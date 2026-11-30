@@ -153,15 +153,6 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_WC_PIECES", "2"),
     ("VICTORY_WC_NO_BACK_PC", "1"),
     ("VICTORY_WC_NO_BACK_MIN_BYTES", "1024"),
-    // Zero-copy UMA for System RAM fallback windows & buffers (`place_fallback` only:
-    // never touches device-local GDDR VRAM buffers, Phase 5 flight-safe) + ReBAR
-    // `GPU_UPLOAD` for >= 1 MiB write-combined buffers (`!o.mapped` BAR1 readback guard).
-    // Keep `VICTORY_PORT_CONSTANTS=0` so the 182 MB compute/skinning UAV stays in GDDR VRAM.
-    ("VICTORY_INPLACE", "3"),
-    ("VICTORY_INPLACE_VIEW", "2"),
-    ("VICTORY_INPLACE_MB", "3072"),
-    ("VICTORY_WC_BAR", "1"),
-    ("VICTORY_PORT_CONSTANTS", "0"),
 ];
 
 /// Settings a start keeps from its surroundings; every other
