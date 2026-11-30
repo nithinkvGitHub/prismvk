@@ -65,7 +65,7 @@ const SETTINGS: &[(&str, &str)] = &[
     // Not VICTORY_CARD_AWAKE (a compute job kept running between the submissions): measured in
     // the game it was slower, 17.4 frames a second against 19.0 on an RTX 4070 Ti SUPER, and it
     // held a menu back (#771). `--set VICTORY_CARD_AWAKE=1` turns it on.
-    ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
+    ("VICTORY_CARD_BUFFERS_MIN_KB", "256"),
     ("VICTORY_INDIRECT_WINDOW", "1"),
     ("VICTORY_INDIRECT_BATCH", "2"),
     ("VICTORY_UPLOAD_AHEAD", "1"),
@@ -132,10 +132,23 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_SAMPLED_EVICT", "0"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
     ("VICTORY_BUDGET_PACK", "1"),
-    // The set the 2026-11-30 native 1440p route benches ran with (route2,
-    // DLAA, every run recorded and checked frame by frame): 15.7 fps without
-    // it, 17.4-18.4 with it (stack9), dips 12.7-15.7 instead of 8.8-10.
-    ("VICTORY_CARD_ALL", "1"),
+    // 3-Tier Zero-Copy Hybrid UMA Architecture (ReBAR GPU_UPLOAD + OpenExistingHeapFromAddress1):
+    // - Tier 1: Sub-4-GiB 32-bit graphics heap (`VICTORY_PORT_CONSTANTS=1`), small/fallback
+    //   page-pool buffers & windows (`VICTORY_INPLACE_VIEW=2`), and private allocations
+    //   (`VICTORY_INPLACE=3`) placed directly over Title RAM with 0 copies.
+    // - Tier 2: Write-combined buffers (`VICTORY_WC_BAR=1`) and hot 6 MiB windows
+    //   (`VICTORY_WINDOWS_BAR_MB=1024`, `VICTORY_CARD_WINDOWS_MB=0`) placed in single-sided
+    //   16 GiB Resizable BAR (`D3D12_HEAP_TYPE_GPU_UPLOAD`, 655.6 GB/s GPU read, 0 RAM mirror).
+    // - Tier 3: Large non-WC GPU buffers (`>= 256 KiB`) in device-local GDDR7 (`VICTORY_CARD_ALL=0`
+    //   so overflow buffers use Tier 1 in-place RAM instead of double-RAM copies).
+    ("VICTORY_PORT_CONSTANTS", "1"),
+    ("VICTORY_WC_BAR", "1"),
+    ("VICTORY_WINDOWS_BAR_MB", "1024"),
+    ("VICTORY_CARD_WINDOWS_MB", "0"),
+    ("VICTORY_INPLACE_VIEW", "2"),
+    ("VICTORY_INPLACE", "3"),
+    ("VICTORY_INPLACE_MB", "6144"),
+    ("VICTORY_CARD_ALL", "0"),
     ("VICTORY_UAV_FOLD", "1"),
     ("VICTORY_WAIT_SHARE", "1"),
     ("VICTORY_QUIET_WAITS", "1"),

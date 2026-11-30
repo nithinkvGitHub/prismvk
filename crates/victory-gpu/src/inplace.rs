@@ -2037,6 +2037,24 @@ pub(crate) mod tests {
         assert!(probe.reserved_section_refused, "a reserved section is refused");
     }
 
+    #[test]
+    fn host_gpu_probe_opens_private_and_section_view_memory_in_place() {
+        let Some(host) = crate::host::host() else { return };
+        let device = &host.device;
+        if device.cast::<ID3D12Device13>().is_err() {
+            eprintln!("no ID3D12Device13 on host GPU");
+            return;
+        }
+        let probe = probe(device, &|| host.video_memory(), 4);
+        for line in &probe.lines {
+            eprintln!("host GPU in-place probe: {line}");
+        }
+        assert!(probe.part_reads, "host GPU reads private memory in place");
+        assert!(probe.part_writes, "host GPU writes land in private memory");
+        assert!(probe.section_reads && probe.section_writes, "host GPU reads/writes a committed section in place");
+        assert!(probe.section_outlives_views, "the section's heap does not depend on views on host GPU");
+    }
+
     /// Stage 1's own call on the software adapter: a title buffer that
     /// begins and ends off the 64 KiB lines is placed over its pages, the
     /// GPU reads the buffer's bytes at the offset the views use, and its

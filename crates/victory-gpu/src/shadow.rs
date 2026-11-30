@@ -9620,8 +9620,12 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     }
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the CPU's side beside it. With `card_late`, later.
-    let card_late_blocked = card_late() > 0 && !windows_own();
-    let admission = if card_late_blocked { None } else { Some(window_admission(len)) };
+    // When `window_admission` already refuses a device-local side (e.g. cap/budget
+    // reached, or `VICTORY_CARD_WINDOWS_MB=0` in favor of `VICTORY_WINDOWS_BAR_MB`),
+    // `card_late` can never promote it later, so pass the refusal to `place_fallback`.
+    let raw_admission = window_admission(len);
+    let card_late_blocked = raw_admission.is_ok() && card_late() > 0 && !windows_own();
+    let admission = if card_late_blocked { None } else { Some(raw_admission) };
     // The windows the policy refuses a device-local side would stay in system memory: place them
     // over the title's own backing when it can be opened (`crate::inplace::place_fallback`).
     if admission.as_ref().is_some_and(|a| a.is_err())
