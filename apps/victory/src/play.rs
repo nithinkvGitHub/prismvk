@@ -132,23 +132,9 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_SAMPLED_EVICT", "0"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
     ("VICTORY_BUDGET_PACK", "1"),
-    // 3-Tier Zero-Copy Hybrid UMA Architecture (ReBAR GPU_UPLOAD + OpenExistingHeapFromAddress1):
-    // - Tier 1: Sub-4-GiB 32-bit graphics heap (`VICTORY_PORT_CONSTANTS=1`), overflow
-    //   page-pool windows (`VICTORY_INPLACE_VIEW=1`), and private allocations
-    //   (`VICTORY_INPLACE=3`) placed directly over Title RAM with 0 copies.
-    // - Tier 2: Large (>= 1 MiB) write-combined buffers (`VICTORY_WC_BAR=1`) and hot 6 MiB windows
-    //   (`VICTORY_WINDOWS_BAR_MB=1024`, `VICTORY_CARD_WINDOWS_MB=0`) placed in single-sided
-    //   16 GiB Resizable BAR (`D3D12_HEAP_TYPE_GPU_UPLOAD`, 655.6 GB/s GPU read, 0 RAM mirror).
-    // - Tier 3: UAV buffers that need shader-write tracking keep GPU-side `card_pass` diffing
-    //   (`VICTORY_CARD_ALL=1`, `VICTORY_CARD_BUFFERS_MIN_KB=64`) so the CPU never snapshots or
-    //   diffs them on the CPU thread.
-    ("VICTORY_PORT_CONSTANTS", "1"),
-    ("VICTORY_WC_BAR", "1"),
-    ("VICTORY_WINDOWS_BAR_MB", "1024"),
-    ("VICTORY_CARD_WINDOWS_MB", "0"),
-    ("VICTORY_INPLACE_VIEW", "1"),
-    ("VICTORY_INPLACE", "3"),
-    ("VICTORY_INPLACE_MB", "6144"),
+    // The set the 2026-11-30 native 1440p route benches ran with (route2,
+    // DLAA, every run recorded and checked frame by frame): 15.7 fps without
+    // it, 17.4-18.4 with it (stack9), dips 12.7-15.7 instead of 8.8-10.
     ("VICTORY_CARD_ALL", "1"),
     ("VICTORY_UAV_FOLD", "1"),
     ("VICTORY_WAIT_SHARE", "1"),
