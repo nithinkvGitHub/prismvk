@@ -325,7 +325,9 @@ pub(crate) fn part_opening(device: &ID3D12Device) -> bool {
 
 /// The most bytes of one section run opened as a shared region: opening locks all its pages into
 /// the PC's memory, so a run larger than this is cut to the placement that asked for it.
-const REGION_MOST: u64 = 512 << 20;
+/// Kept to 64 MiB (was 512 MiB) so a single 6 MiB window inside a large section run never locks
+/// hundreds of MiB of untouched pages into physical RAM on 32 GB hosts.
+const REGION_MOST: u64 = 64 << 20;
 
 /// A heap opened on our own view of one run of a section, shared by the placements whose title
 /// addresses fall in it: one view and one heap per run, not per copy. The view is held here and by
@@ -1795,7 +1797,7 @@ fn real_part(spans: &[(u64, u64, bool)]) -> Vec<String> {
 /// census (on a thread of its own: it asks Windows about every copy) 30
 /// and 150 seconds later.
 pub(crate) fn tick() {
-    if level() > 0 {
+    if level() > 0 || view_on() > 0 {
         say();
     }
     if probe_level() == 0 {
