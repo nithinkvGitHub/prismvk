@@ -4099,10 +4099,15 @@ fn unified_pieces(address: u64, len: u64, left: bool, wc_left: bool, owner: Opti
     for (a, b, c) in pieces {
         CLASS_BYTES[0][c].fetch_add(b - a, Ordering::Relaxed);
         let left_here = left || !keep.is_none_or(|k| k[c]) || wc_left && c == mem_class::WRITE_COMBINED;
+        // Never force CPU-side snapshot/compare (`defer_gpu_write`) on a `mapped`
+        // (`D3D12_HEAP_TYPE_GPU_UPLOAD` / Resizable BAR) buffer: CPU reads from
+        // BAR1 cross PCIe uncached at ~0.05 GB/s (50 MB/s), stalling the frame
+        // by 200+ ms. Small (< 1 MiB) WC buffers are excluded from `wc_bar` so
+        // aliased skinning/exposure buffers use GPU compare instead.
         let aliased = left_here
             && !left
             && unified_alias()
-            && owner.is_some_and(|o| o.len < unified_alias_max() && shared_with_others(o, a, b));
+            && owner.is_some_and(|o| !o.mapped && o.len < unified_alias_max() && shared_with_others(o, a, b));
         if aliased {
             ALIASED_BACK.fetch_add(b - a, Ordering::Relaxed);
         }
@@ -4545,7 +4550,11 @@ pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
 fn wc_bar(len: u64) -> bool {
     static MODE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     let mode = MODE.get_or_init(|| std::env::var("VICTORY_WC_BAR").ok());
-    wc_bar_allowed(mode.as_deref(), wc_no_back_cutoff(), len)
+    // Keep buffers < `unified_alias_max()` (1 MiB) off `GPU_UPLOAD` so small
+    // aliased WC buffers that shaders write and other copies read can be
+    // compared on the GPU instead of being read by the CPU over BAR1.
+    let cutoff = wc_no_back_cutoff().map(|min| min.max(unified_alias_max()));
+    wc_bar_allowed(mode.as_deref(), cutoff, len)
 }
 
 fn wc_bar_allowed(mode: Option<&str>, cutoff: Option<u64>, len: u64) -> bool {
