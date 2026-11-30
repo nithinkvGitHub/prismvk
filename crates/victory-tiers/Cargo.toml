@@ -1,0 +1,13 @@
+[package]
+name = "victory-tiers"
+description = "Tiered memory for emulated unified memory: per-object access heat, per-account budgets with hysteresis, and one policy over them. No title, D3D12 or OS dependency."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

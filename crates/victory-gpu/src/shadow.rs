@@ -109,6 +109,13 @@ pub(crate) struct Shadow {
     /// Of a window, the frames after the one it was made in that asked for
     /// it ([`card_late`]).
     frames: std::sync::atomic::AtomicU32,
+    /// Of a window, the seconds of the last 44 it was asked for
+    /// (`victory_tiers::Bits`): the idle time weighs a window in use
+    /// ([`let_go_idle`], `crate::tiers::window_idle_ms`).
+    seconds: victory_tiers::Bits,
+    /// Of a window: the line it was last counted as kept for
+    /// (`crate::tiers::window_kept`).
+    kept_line: AtomicU64,
     /// The lowest and highest title address asked for in the copy (a
     /// window is 4 MiB whatever was asked: measured for the memory line).
     asked: [AtomicU64; 2],
@@ -5594,7 +5601,10 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// - only the copy holds its host buffer: no descriptor slot views it (a
 ///   slot keeps the buffer it views, `HostHeap::kept`), so no draw can read
 ///   it through a slot made earlier;
-/// - nothing asked for it for `IDLE_MS` and `IDLE_FRAMES` frames.
+/// - nothing asked for it for `IDLE_MS` and `IDLE_FRAMES` frames, and, when
+///   the PC's memory is short and that time with it, for 10 s if it is in
+///   use and up to 60 s if it was made again soon after its last let-go
+///   (`crate::tiers::window_idle_ms`).
 ///
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
@@ -5611,19 +5621,34 @@ pub(crate) fn let_go_idle() {
         }
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         let card_ms = card_windows_idle_ms();
-        let idle: Vec<(u64, u64)> = map
+        let second = crate::tiers::second();
+        // The windows' steps looked up under one hold of their lock.
+        let idle: Vec<(u64, u64)> = crate::tiers::window_holds(|hold| map
             .iter()
             .filter(|(_, s)| {
-                let ms = if card_ms > 0 && s.card.is_some() { idle_ms.min(card_ms) } else { idle_ms };
-                Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
+                let on_card_ms = card_ms > 0 && s.card.is_some();
+                let ms = if on_card_ms { idle_ms.min(card_ms) } else { idle_ms };
+                if Arc::strong_count(s) != 1 || !crate::host::long_ago(s.used.load(Ordering::Relaxed), ms, IDLE_FRAMES) {
+                    return false;
+                }
+                // Idle for what the PC's memory gives now: a window in use, or
+                // made again soon after its last let-go, waits longer
+                // (`crate::tiers::window_idle_ms`); not one held to its own
+                // time on the card (`VICTORY_CARD_WINDOWS_IDLE_MS`).
+                if !on_card_ms {
+                    let (held, kept) = crate::tiers::window_idle_ms(ms, s.seconds.count(second), hold(s.start, s.len));
+                    if kept != victory_tiers::Kept::No && !crate::host::long_ago(s.used.load(Ordering::Relaxed), held, IDLE_FRAMES) {
+                        crate::tiers::window_kept(kept, s.len, &s.kept_line);
+                        return false;
+                    }
+                }
+                crate::host::references(&s.buffer) == 1
                     // Slots made before a window went to the card late
                     // show its CPU's side ([`card_late_windows`]).
                     && s.card.as_ref().is_none_or(|c| c.staging.shared().is_none_or(|b| crate::host::references(b) == 1))
             })
             .map(|(key, _)| *key)
-            .collect();
+            .collect());
         idle.into_iter().filter_map(|key| map.remove(&key)).collect()
     };
     card_late_windows();
@@ -5636,6 +5661,7 @@ pub(crate) fn let_go_idle() {
     for shadow in gone {
         LET_GO[0].fetch_add(1, Ordering::Relaxed);
         LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
+        crate::tiers::window_let_go(shadow.start, shadow.len);
         // Nothing runs now and nothing names it: freed at once unless a
         // submission is running after all.
         crate::host::retire(shadow);
@@ -5986,6 +6012,8 @@ impl Shadow {
             kept: Mutex::default(),
             used: AtomicU64::new(crate::host::moment()),
             frames: Default::default(),
+            seconds: victory_tiers::Bits::new(),
+            kept_line: AtomicU64::new(0),
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
             unsized_asks: AtomicU64::new(0),
             written: Default::default(),
@@ -9514,6 +9542,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             if was >> 32 != now >> 32 {
                 shadow.frames.fetch_add(1, Ordering::Relaxed);
             }
+            shadow.seconds.note(crate::tiers::second());
         }
         if shadow.asked[0].load(Ordering::Relaxed) > address {
             shadow.asked[0].fetch_min(address, Ordering::Relaxed);
@@ -9564,6 +9593,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     }
     let shadow = made_window(start, len)?;
     note(&shadow);
+    crate::tiers::window_made(start, len);
     map.insert((start, len), shadow.clone());
     Some(shadow)
 }
