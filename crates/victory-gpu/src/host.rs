@@ -13156,6 +13156,11 @@ static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::
 /// threads' copies; and the ranges asked ahead.
 static FRONT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Since the last frame-rate line, of the copies' refreshes on any thread
+/// ([`Batch::update`]): nanoseconds summed over threads, how many, the longest
+/// one, and how many found nothing to copy after all.
+static ONE_COPY: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
 /// Since the last frame-rate line, nanoseconds of the submitting thread
 /// around its submissions ([`Host::send_late`]): after one is sent, its
 /// flight noted in the line, what settled meanwhile and the landed lists
@@ -13303,6 +13308,38 @@ fn submit_split_line(frames: f64) {
         ms[14],
         ms[15],
     );
+    // Where the refreshes' time goes (the front pass and the flushes among the steps), so a
+    // change to them can be aimed at the part that costs: sifting out the copies known to copy
+    // nothing, asking the write watch ahead, and the threads' copies (with the textures due).
+    let front: [f64; 4] = std::array::from_fn(|i| {
+        let v = FRONT[i].swap(0, Ordering::Relaxed) as f64 / frames;
+        if i < 3 { v / 1e6 } else { v }
+    });
+    let among: [f64; 4] = std::array::from_fn(|i| {
+        let v = AMONG[i].swap(0, Ordering::Relaxed) as f64 / frames;
+        if i < 3 { v / 1e6 } else { v }
+    });
+    let one: [u64; 4] = std::array::from_fn(|i| ONE_COPY[i].swap(0, Ordering::Relaxed));
+    if one[1] > 0 || front.iter().chain(among.iter()).any(|&v| v > 0.0) {
+        tracing::info!(
+            "refreshes split per frame: in front of submissions {:.2} ms sifting, {:.2} ms asking the write watch ahead ({:.0} ranges), \
+             {:.2} ms the threads' copies and textures; among the steps (big flushes) {:.2} ms sifting, {:.2} ms asking ahead ({:.0} \
+             ranges), {:.2} ms the threads' copies; copies' refreshes on all threads {:.2} ms summed in {:.0} ({:.0} found nothing to \
+             copy), the longest {:.2} ms",
+            front[0],
+            front[1],
+            front[3],
+            front[2],
+            among[0],
+            among[1],
+            among[3],
+            among[2],
+            one[0] as f64 / 1e6 / frames,
+            one[1] as f64 / frames,
+            one[3] as f64 / frames,
+            one[2] as f64 / 1e6,
+        );
+    }
     let [begun, made_again, more] = [0, 1, 2].map(|i| ASKED_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if begun > 0.0 {
         tracing::info!(
@@ -14025,7 +14062,14 @@ impl Batch {
         let started = std::time::Instant::now();
         let _one = crate::timeline::span("a copy's refresh");
         let copied = shadow.update(from, to - from);
-        let us = started.elapsed().as_micros() as u64;
+        let ns = started.elapsed().as_nanos() as u64;
+        let us = ns / 1000;
+        ONE_COPY[0].fetch_add(ns, Ordering::Relaxed);
+        ONE_COPY[1].fetch_add(1, Ordering::Relaxed);
+        ONE_COPY[2].fetch_max(ns, Ordering::Relaxed);
+        if copied == 0 {
+            ONE_COPY[3].fetch_add(1, Ordering::Relaxed);
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
