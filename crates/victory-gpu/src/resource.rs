@@ -4164,6 +4164,15 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
             } else {
                 used.saturating_sub(crate::pool::texture_room())
             };
+            let counted = if used >= budget / 100 * 96 {
+                counted.max(used)
+            } else {
+                counted
+            };
+            if over_budget {
+                let _ = crate::texture::let_go_staging(5_000);
+                crate::host::drop_spare_chunks();
+            }
             let cap = if over_budget { cap.max(768 << 20) } else { cap };
             let align = count_kept
                 && texture_budget_limit().is_none()
@@ -4221,7 +4230,12 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         }
         return (0, 0);
     }
-    let (slots, kept, blocked, cold) = crate::descriptor::evictable_slots(&raws, frame, cutoff);
+    let emergency_sampled_cutoff = (over_budget || EVICTING.load(Relaxed)).then(|| {
+        let sampled_idle_ms = if over_budget { 20_000 } else { 30_000 };
+        record_frame_ring(frame, now_ms, sampled_idle_ms).unwrap_or(cutoff)
+    });
+    let (slots, kept, blocked, cold) =
+        crate::descriptor::evictable_slots(&raws, frame, cutoff, emergency_sampled_cutoff);
     SLOT_STATE[3].store(raws.len() as u64, Relaxed);
     SLOT_STATE[2].store(blocked, Relaxed);
     SLOT_STATE[1].store(kept, Relaxed);

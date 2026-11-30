@@ -2156,6 +2156,7 @@ pub(crate) fn evictable_slots(
     raws: &std::collections::HashMap<usize, usize>,
     frame: u64,
     cutoff: u64,
+    emergency_sampled_cutoff: Option<u64>,
 ) -> (std::collections::HashMap<usize, Vec<(usize, u32, bool)>>, u64, u64, Vec<usize>) {
     let set: std::collections::HashSet<usize> = raws.keys().copied().collect();
     let mut by_texture: std::collections::HashMap<usize, Vec<(usize, u32, bool)>> = std::collections::HashMap::new();
@@ -2164,6 +2165,7 @@ pub(crate) fn evictable_slots(
     let mut other = std::collections::HashSet::new();
     let mut seen = std::collections::HashSet::new();
     let mut sampled = std::collections::HashSet::new();
+    let sampled_cutoff = emergency_sampled_cutoff.unwrap_or(cutoff);
     {
         // (The heaps stay while the lock is held: `mirror`.)
         let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
@@ -2176,7 +2178,7 @@ pub(crate) fn evictable_slots(
                 if lately {
                     seen.insert(raw);
                 }
-                if crate::sampled::sampled_since(index, cutoff).unwrap_or(true) {
+                if crate::sampled::sampled_since(index, sampled_cutoff).unwrap_or(true) {
                     sampled.insert(raw);
                 }
                 if ok || indexed {
@@ -2197,7 +2199,7 @@ pub(crate) fn evictable_slots(
         .filter(|raw| !sampled.contains(raw) && !seen.contains(raw))
         .filter_map(|raw| raws.get(raw).copied())
         .collect();
-    let trusted = crate::sampled::evict_on();
+    let trusted = crate::sampled::evict_on() || emergency_sampled_cutoff.is_some();
     by_texture.retain(|raw, _| {
         !seen.contains(raw) && (!blocked.contains(raw) || trusted && !other.contains(raw) && !sampled.contains(raw))
     });

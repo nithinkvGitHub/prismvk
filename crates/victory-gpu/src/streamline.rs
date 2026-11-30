@@ -3061,11 +3061,12 @@ struct Stuck {
 }
 
 /// `VICTORY_FRAMEGEN_REARM=<presents>`: how many presents in a row with one frame shown while
-/// more are asked switch frame generation off and on again (90 unless set, about five seconds
-/// at the frame rates it is used at; 0: never).
+/// more are asked switch frame generation off and on again (0 unless set, never: NVIDIA's
+/// `dlfgPresent.cpp` resets its own frame timer on >100 ms frame spikes and recovers on its
+/// own, whereas calling `set_options(DLSSG_OFF)` can lock `slDLSSG` at `presented=1`).
 fn rearm_after() -> u32 {
     static AFTER: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *AFTER.get_or_init(|| std::env::var("VICTORY_FRAMEGEN_REARM").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(90))
+    *AFTER.get_or_init(|| std::env::var("VICTORY_FRAMEGEN_REARM").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
 /// One present for the watch: what it was, the frames asked for each rendered one (0 off),

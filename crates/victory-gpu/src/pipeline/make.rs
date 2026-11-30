@@ -562,11 +562,11 @@ fn wait_budget() -> Duration {
 }
 
 /// As [`wait_budget`], for passes over the screen (`VICTORY_SCREEN_WAIT_MS`,
-/// 10 s; 0: like the others). Below the title's 30 s watchdog.
+/// 1.5 s; 0: like the others). Below the title's 30 s watchdog.
 fn screen_budget() -> Duration {
     static BUDGET: OnceLock<Duration> = OnceLock::new();
     *BUDGET.get_or_init(|| {
-        let millis = std::env::var("VICTORY_SCREEN_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(10_000);
+        let millis = std::env::var("VICTORY_SCREEN_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1_500);
         Duration::from_millis(millis)
     })
 }
@@ -1032,10 +1032,10 @@ fn wait_free_only() -> bool {
 /// are past their budget. In one run's world loading every screen wait that
 /// reached the 10 s budget ended without the pipeline (55 waits, 550 s) and
 /// 34 of the 43 waits after such a one ran out again, while every wait under
-/// 5 s got its pipeline. `VICTORY_SCREEN_WAIT_ONCE=1`; off by default.
+/// 5 s got its pipeline. `VICTORY_SCREEN_WAIT_ONCE=0`: off; on by default.
 fn screen_wait_once() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SCREEN_WAIT_ONCE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCREEN_WAIT_ONCE").is_none_or(|v| v != "0"))
 }
 
 /// Waits for a build or a memory deferral. Returns whether the budget ran out.
@@ -1074,6 +1074,16 @@ fn reserve_wait(spent: &mut (u64, Duration), frame: u64, budget: Duration, room:
 fn wait(p: &Pending, frame: u64) {
     let screen = p.waits_as_screen();
     if screen && p.ran_out.load(Ordering::Relaxed) {
+        return;
+    }
+    if !matches!(
+        crate::memguard::decide(
+            512 << 20,
+            crate::memguard::figures_now(),
+            crate::memguard::floors()
+        ),
+        crate::memguard::Verdict::Allow
+    ) {
         return;
     }
     let budget = if screen { screen_budget() } else { wait_budget() };
@@ -1666,7 +1676,10 @@ fn worker_count(asked: Option<usize>, processors: usize) -> usize {
 fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool) -> usize {
     match asked {
         Some(n) => n.clamp(1, 64),
-        None if limited_ram => (processors * 3 / 4).clamp(2, 8),
+        // On <= 32 GB machines, NVIDIA's D3D12 / ptxas compiler threads each
+        // allocate ~500 MB-1 GB of private commit during cold shader compilation.
+        // Capping default workers to 2 prevents multi-gigabyte driver heap bloat.
+        None if limited_ram => 2,
         None => (processors * 3 / 4).clamp(2, 24),
     }
 }
@@ -1677,12 +1690,13 @@ fn workers() -> bool {
     *RUNNING.get_or_init(|| {
         let mut running = false;
         crate::indirect::early();
+        let limited = crate::residency::limited_host_ram();
         let workers = worker_count_for(
             std::env::var("VICTORY_PIPELINE_WORKERS")
                 .ok()
                 .and_then(|v| v.trim().parse().ok()),
             std::thread::available_parallelism().map_or(2, |n| n.get()),
-            crate::residency::limited_host_ram(),
+            limited,
         );
         tracing::info!(workers, "pipeline workers");
         GENERAL_WORKERS.store(workers, Ordering::Relaxed);
@@ -1691,7 +1705,11 @@ fn workers() -> bool {
             tracing::info!(cap, "workers for compute pipelines no draw asked for (VICTORY_COMPUTE_KEEP)");
             QUEUE.lock().unwrap_or_else(|e| e.into_inner()).early_compute_cap = cap;
         }
-        let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
+        let screens = if screens_first() {
+            if limited { 1 } else { SCREEN_WORKERS }
+        } else {
+            0
+        };
         for i in 0..workers + screens + asked_workers() {
             let screens_only = (workers..workers + screens).contains(&i);
             let asked_only = i >= workers + screens;
@@ -1950,9 +1968,9 @@ mod tests {
         assert_eq!(worker_count(None, 64), 24);
         assert_eq!(worker_count(Some(0), 24), 1);
         assert_eq!(worker_count(Some(20), 24), 20);
-        assert_eq!(worker_count_for(None, 8, true), 6);
-        assert_eq!(worker_count_for(None, 16, true), 8);
-        assert_eq!(worker_count_for(None, 24, true), 8);
+        assert_eq!(worker_count_for(None, 8, true), 2);
+        assert_eq!(worker_count_for(None, 16, true), 2);
+        assert_eq!(worker_count_for(None, 24, true), 2);
         assert_eq!(worker_count_for(Some(12), 8, true), 12);
     }
 
