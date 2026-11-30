@@ -1361,3 +1361,89 @@ fn scrub_nan_uses_bitwise_iuge_and_clamp_hdr_replaces_nan_with_zero() {
         "clamp_hdr must replace NaN with 0.0, not +65024.0"
     );
 }
+
+#[test]
+fn sampled_marks_dedup_across_dominating_blocks() {
+    use super::{Lower, MarkKey, SAMPLED_MARKS_HERE};
+
+    let words = [
+        0xBF06_8000, // s_cmp_eq_u32 s0, 0
+        0xBF84_0002, // s_cbranch_scc0 -> arm B
+        0x7E02_0281, // arm A: v_mov_b32 v1, 1
+        0xBF82_0001, // s_branch -> join
+        0x7E02_0282, // arm B: v_mov_b32 v1, 2
+        0x7E04_0283, // join: v_mov_b32 v2, 3
+        S_ENDPGM,
+    ];
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![RootParam {
+            root: RootType::Constants,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: vec![],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 0,
+            threads: [32, 1, 1],
+        }),
+        code,
+    };
+    let p = ir::build(&native.code, false, 16).unwrap();
+    assert_eq!(p.blocks.len(), 4, "entry, arm A, arm B, join");
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let parts = Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+    };
+    let bad = std::collections::HashMap::new();
+    SAMPLED_MARKS_HERE.set(Some(true));
+    let mut l = Lower::new(&parts, &bad);
+    let atomic = "dx.op.atomicBinOp.i32";
+    let key1 = MarkKey::LoadedSite((0, 0), 0);
+    let key2 = MarkKey::LoadedSite((0, 1), 0);
+    let idx = l.s.m.i32(42);
+
+    // Entry (IR block 0) dominates every block: repeated samples in entry and
+    // in the join block (IR block 3) emit a single SLOT_SAMPLED atomic.
+    l.cur_ir = 0;
+    let h1 = l.heap_handle_noted(idx, false, false, (2, 0), false, Some(key1));
+    l.mark_sampled(h1);
+    l.mark_sampled(h1);
+    assert_eq!(l.s.m.call_args(atomic).count(), 1);
+    l.cur_ir = 3;
+    l.mark_sampled(h1);
+    assert_eq!(l.s.m.call_args(atomic).count(), 1);
+
+    // A mark inside a conditional sub-block does not suppress a later mark
+    // on the same IR block's unconditional spine.
+    l.cur_ir = 1;
+    let h2 = l.heap_handle_noted(idx, false, false, (2, 0), false, Some(key2));
+    l.guard_depth = 1;
+    l.mark_sampled(h2);
+    l.guard_depth = 0;
+    assert_eq!(l.s.m.call_args(atomic).count(), 2);
+    l.mark_sampled(h2);
+    assert_eq!(l.s.m.call_args(atomic).count(), 3);
+
+    // Sibling arms (IR blocks 1 and 2) do not dominate each other.
+    l.cur_ir = 2;
+    l.mark_sampled(h2);
+    assert_eq!(l.s.m.call_args(atomic).count(), 4);
+    SAMPLED_MARKS_HERE.set(None);
+}
