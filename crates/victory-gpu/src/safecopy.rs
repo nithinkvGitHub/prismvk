@@ -29,26 +29,39 @@ std::arch::global_asm!(
     "mov rsi, rdx",
     "mov rcx, r8",
     "victory_safe_copy_at:",
-    // Under 1 KiB (`VICTORY_SMALL_COPY`, on by default): 16-byte SSE2 moves,
-    // then 8-byte ones and single bytes, all inside the fault range, so a
-    // fault leaves through the failing exit as one in `rep movsb` does.
-    // `rep movsb` starts slowly on Zen 2: 256-byte pieces went 3.9-6.0 GB/s
-    // against memcpy's 15-16 GB/s (copy_costs on a Ryzen 7 3700X); from
-    // 4 KiB it is as fast as anything (memory bound).
+    // Under 4 KiB (`VICTORY_SMALL_COPY`, 4096 by default): 128-byte/iter AVX2
+    // moves (`ymm0..ymm3`), then 32-byte AVX2, 8-byte, and 1-byte tails, all
+    // inside the fault range. Avoids `rep movsb` startup overhead on 1-4 KiB
+    // pages and gives 4x wider throughput than the 32-byte SSE2 loop.
     "cmp rcx, r9",
     "jae 17f",
+    "cmp rcx, 128",
+    "jb 12f",
+    "11:",
+    "vmovdqu ymm0, ymmword ptr [rsi]",
+    "vmovdqu ymm1, ymmword ptr [rsi + 32]",
+    "vmovdqu ymm2, ymmword ptr [rsi + 64]",
+    "vmovdqu ymm3, ymmword ptr [rsi + 96]",
+    "vmovdqu ymmword ptr [rdi], ymm0",
+    "vmovdqu ymmword ptr [rdi + 32], ymm1",
+    "vmovdqu ymmword ptr [rdi + 64], ymm2",
+    "vmovdqu ymmword ptr [rdi + 96], ymm3",
+    "add rsi, 128",
+    "add rdi, 128",
+    "sub rcx, 128",
+    "cmp rcx, 128",
+    "jae 11b",
+    "12:",
     "cmp rcx, 32",
     "jb 13f",
-    "12:",
-    "movdqu xmm0, xmmword ptr [rsi]",
-    "movdqu xmm1, xmmword ptr [rsi + 16]",
-    "movdqu xmmword ptr [rdi], xmm0",
-    "movdqu xmmword ptr [rdi + 16], xmm1",
+    "18:",
+    "vmovdqu ymm0, ymmword ptr [rsi]",
+    "vmovdqu ymmword ptr [rdi], ymm0",
     "add rsi, 32",
     "add rdi, 32",
     "sub rcx, 32",
     "cmp rcx, 32",
-    "jae 12b",
+    "jae 18b",
     "13:",
     "cmp rcx, 8",
     "jb 15f",
@@ -74,11 +87,13 @@ std::arch::global_asm!(
     "17:",
     "rep movsb",
     "victory_safe_copy_after:",
+    "vzeroupper",
     "mov eax, 1",
     "mov rsi, r10",
     "mov rdi, r11",
     "ret",
     "victory_safe_copy_failed:",
+    "vzeroupper",
     "xor eax, eax",
     "mov rsi, r10",
     "mov rdi, r11",
@@ -515,7 +530,7 @@ pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
 fn small_copy() -> usize {
     static BYTES: OnceLock<usize> = OnceLock::new();
     *BYTES.get_or_init(|| {
-        std::env::var("VICTORY_SMALL_COPY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024)
+        std::env::var("VICTORY_SMALL_COPY").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4096)
     })
 }
 

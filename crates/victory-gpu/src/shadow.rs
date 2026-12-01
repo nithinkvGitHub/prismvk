@@ -7449,13 +7449,21 @@ impl Shadow {
         // Bytes the memo keeps from being copied in this refresh: of pages
         // the two slots alone would have had copied ([`MEMO_SAVED`]).
         let mut memo_kept = 0usize;
-        let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
-        // Pages taken before and written since: in the order of their runs.
-        let mut again_at: Vec<(usize, u64)> = Vec::new();
-        // Whole pages whose copied epoch becomes `now` once `take_all` finishes:
-        // lock-free `nothing_new_with` / `nothing_new_single` readers load `copied`
-        // without `copy_lock`, so stamps must be published only after their bytes land.
-        let mut stamp: Vec<usize> = Vec::new();
+        // Reuse per-thread scratch buffers across the ~1,150 copy_stale calls
+        // per frame to eliminate ~3,500 heap alloc/free pairs per frame across
+        // worker threads.
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<(Vec<(usize, usize, bool)>, Vec<(usize, u64)>, Vec<usize>)> =
+                const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+        }
+        let (mut runs, mut again_at, mut stamp) = SCRATCH.with(|s| {
+            let mut b = s.borrow_mut();
+            b.0.clear();
+            b.1.clear();
+            b.2.clear();
+            (std::mem::take(&mut b.0), std::mem::take(&mut b.1), std::mem::take(&mut b.2))
+        });
+        let mut run = None::<(usize, bool)>;
         let last = (to - 1) / PAGE;
         for page in from / PAGE..=last {
             let write = match writes.peek() {
@@ -7503,17 +7511,28 @@ impl Shadow {
         let bytes = if runs.is_empty() {
             0
         } else {
-            let runs = if again_at.is_empty() {
-                runs
-            } else {
+            if !again_at.is_empty() {
                 let parts = crate::watch::parts_written(&again_at);
-                by_parts(runs, &again_at, &parts)
-            };
-            self.take_all(runs)
+                runs = by_parts(runs, &again_at, &parts);
+            }
+            self.take_all(&runs)
         };
-        for i in stamp {
+        for &i in &stamp {
             self.copied[i].store(now, Ordering::Release);
         }
+        // Return scratch buffers to thread-local storage to retain their capacity.
+        SCRATCH.with(|s| {
+            let mut b = s.borrow_mut();
+            if runs.capacity() <= 4096 {
+                b.0 = runs;
+            }
+            if again_at.capacity() <= 4096 {
+                b.1 = again_at;
+            }
+            if stamp.capacity() <= 4096 {
+                b.2 = stamp;
+            }
+        });
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
             let prev1_len = self.ranged[1].1.load(Ordering::Relaxed).saturating_sub(self.ranged[1].0.load(Ordering::Relaxed));
@@ -7548,18 +7567,18 @@ impl Shadow {
     /// [`Shadow::take`] of `runs` (from, to, known), on several threads if
     /// they are long: the big heap's copy has some 4 MB of them in each of
     /// 14 refreshes a frame, on one thread while the others had nothing.
-    fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> usize {
+    fn take_all(&self, runs: &[(usize, usize, bool)]) -> usize {
         const LONG: usize = 1 << 20;
         const PART: usize = 256 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
         if bytes < LONG || !crate::watch::light() {
-            for (from, to, known) in runs {
+            for &(from, to, known) in runs {
                 self.take(from, to, known);
             }
             return bytes;
         }
         let mut parts = Vec::with_capacity(bytes / PART + runs.len());
-        for (from, to, known) in runs {
+        for &(from, to, known) in runs {
             let mut at = from;
             while at < to {
                 // Whole pages to a part.

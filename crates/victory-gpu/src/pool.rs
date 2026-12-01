@@ -241,10 +241,23 @@ impl Ranges {
 
     /// The lowest place for `len` bytes at a multiple of `align`.
     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
+        // Best-fit (tightest hole first, immediate exit on exact fit): keeps
+        // large contiguous ranges intact so 64 MiB VRAM blocks coalesce and
+        // return to Windows during long drives instead of fragmenting.
+        let mut best: Option<(u64, u64, u64)> = None;
+        for (&start, &size) in &self.0 {
             let at = start.next_multiple_of(align);
-            (at + len <= start + size).then_some((start, size, at))
-        })?;
+            if at + len <= start + size {
+                if size == len && at == start {
+                    best = Some((start, size, at));
+                    break;
+                }
+                if best.is_none_or(|(_, best_size, _)| size < best_size) {
+                    best = Some((start, size, at));
+                }
+            }
+        }
+        let (start, size, at) = best?;
         self.0.remove(&start);
         if at > start {
             self.0.insert(start, at - start);
