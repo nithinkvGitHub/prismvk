@@ -17,6 +17,7 @@ use tracing::info;
 use victory_shader::HwStage;
 use victory_spirv::{
     ComputeKernelConfig, SpirvError, compile_rdna2_compute, compile_rdna2_fragment,
+    compile_rdna2_mesh, compile_rdna2_vertex,
 };
 use victory_vk::VkHost;
 
@@ -39,6 +40,10 @@ struct AuditState {
     containers_seen: usize,
     programs_seen: usize,
     compiled_ok: usize,
+    ok_cs: usize,
+    ok_ps: usize,
+    ok_vs: usize,
+    ok_ms: usize,
     ir_err: usize,
     total_compile_us: u64,
     total_spirv_words: usize,
@@ -109,14 +114,21 @@ pub fn audit_xbox_shader_container(container_bytes: &[u8]) {
                 continue;
             }
         };
-        let res = if np.stage == HwStage::Ps {
-            compile_rdna2_fragment(&prog)
-        } else {
-            compile_rdna2_compute(&prog, ComputeKernelConfig::default())
+        let res = match np.stage {
+            HwStage::Ps => compile_rdna2_fragment(&prog),
+            HwStage::Vs => compile_rdna2_vertex(&prog),
+            HwStage::Ms => compile_rdna2_mesh(&prog, 64, 64),
+            _ => compile_rdna2_compute(&prog, ComputeKernelConfig::default()),
         };
         match res {
             Ok(words) => {
                 st.compiled_ok += 1;
+                match np.stage {
+                    HwStage::Ps => st.ok_ps += 1,
+                    HwStage::Vs => st.ok_vs += 1,
+                    HwStage::Ms => st.ok_ms += 1,
+                    _ => st.ok_cs += 1,
+                }
                 st.total_spirv_words += words.len();
                 st.total_compile_us += t0.elapsed().as_micros() as u64;
             }
@@ -153,6 +165,10 @@ pub fn audit_xbox_shader_container(container_bytes: &[u8]) {
             containers = st.containers_seen,
             programs = st.programs_seen,
             compiled_ok = st.compiled_ok,
+            cs = st.ok_cs,
+            ps = st.ok_ps,
+            vs = st.ok_vs,
+            ms = st.ok_ms,
             pct = format!("{pct:.1}%"),
             avg_us,
             ir_err = st.ir_err,

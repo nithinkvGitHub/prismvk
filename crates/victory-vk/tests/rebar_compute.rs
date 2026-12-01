@@ -5,7 +5,8 @@ use std::time::Instant;
 use ash::vk;
 use victory_spirv::{
     ComputeKernelConfig, DetilePushArgs, XBOX_64KB_D_32BPP_EQ, compile_rdna2_compute,
-    compile_rdna2_fragment, emit_detile_2d_u32_kernel, emit_fullscreen_mesh_shader_ext,
+    compile_rdna2_fragment, compile_rdna2_fragment_bindless, compile_rdna2_mesh,
+    compile_rdna2_vertex, emit_detile_2d_u32_kernel, emit_fullscreen_mesh_shader_ext,
     emit_fullscreen_vertex_shader, emit_ray_query_test_kernel, emit_rebar_fma_benchmark_kernel,
     emit_solid_fragment_shader, emit_textured_fragment_shader,
     emit_textured_fullscreen_vertex_shader, swizzle_offset_bytes_cpu,
@@ -1166,4 +1167,208 @@ fn vk_host_detile_64kb_d_32bpp_offload_on_rtx5070() {
         assert_eq!(linear[(y * width + x) as usize], expected, "mismatch at ({x}, {y})");
     }
     println!("VkHost 1024x1024 64KB_D GPU Async-Compute detile offload on RTX 5070: PASS!");
+}
+
+#[test]
+fn rdna2_vertex_plus_fragment_live_render_on_rtx5070() {
+    let ctx = VkContext::new("victory-vk-rdna2-vs-ps-test").expect("Vulkan 1.4 context");
+    let arena = RebarArena::new(&ctx, 4 * 1024 * 1024).expect("ReBAR arena");
+    let mut ring = CommandRing::new(&ctx, ctx.queues.graphics, ctx.graphics_queue, 2).expect("ring");
+
+    // 2x2 RGBA8 texture: TL=Red, TR=Green, BL=Blue, BR=White
+    let tex_bytes: [u8; 16] = [
+        255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+    ];
+    let tex = SampledTexture2D::from_rebar_rgba8(&ctx, &mut ring, &arena, 2, 2, &tex_bytes)
+        .expect("upload texture");
+
+    // Real GFX10 RDNA2 Vertex Shader: computes fullscreen triangle pos0 + UV param0 from v0 (VertexIndex)
+    let vs_words: [u32; 16] = [
+        (0x1a << 25) | (1 << 17) | (0 << 9) | 129, // v_lshlrev_b32 v1, 1, v0
+        (0x1b << 25) | (1 << 17) | (1 << 9) | 130, // v_and_b32 v1, 2, v1        (u_int = 0,2,0)
+        (0x1b << 25) | (2 << 17) | (0 << 9) | 130, // v_and_b32 v2, 2, v0        (v_int = 0,0,2)
+        (0x3f << 25) | (6 << 17) | (0x06 << 9) | 257, // v_cvt_f32_u32 v6, v1    (u)
+        (0x3f << 25) | (7 << 17) | (0x06 << 9) | 258, // v_cvt_f32_u32 v7, v2    (v)
+        (0x03 << 25) | (2 << 17) | (6 << 9) | 262, // v_add_f32 v2, v6, v6       (u*2)
+        (0x03 << 25) | (2 << 17) | (2 << 9) | 243, // v_add_f32 v2, -1.0, v2     (x = u*2-1)
+        (0x03 << 25) | (3 << 17) | (7 << 9) | 263, // v_add_f32 v3, v7, v7       (v*2)
+        (0x03 << 25) | (3 << 17) | (3 << 9) | 243, // v_add_f32 v3, -1.0, v3     (y = v*2-1)
+        (0x3f << 25) | (4 << 17) | (0x01 << 9) | 128, // v_mov_b32 v4, 0         (z = 0.0)
+        (0x3f << 25) | (5 << 17) | (0x01 << 9) | 242, // v_mov_b32 v5, 1.0       (w = 1.0)
+        (0x3e << 26) | (32 << 4) | 0xf,            // exp param0 v6, v7, v4, v5
+        (5 << 24) | (4 << 16) | (7 << 8) | 6,
+        (0x3e << 26) | (1 << 11) | (12 << 4) | 0xf, // exp pos0 v2, v3, v4, v5 done
+        (5 << 24) | (4 << 16) | (3 << 8) | 2,
+        0xbf81_0000,                               // s_endpgm
+    ];
+    let mut vs_code = Vec::new();
+    for w in vs_words {
+        vs_code.extend_from_slice(&w.to_le_bytes());
+    }
+    let vs_prog = victory_shader::ir::build(&vs_code, false, 8).expect("RDNA2 VS decode");
+    let vert_spv = compile_rdna2_vertex(&vs_prog).expect("RDNA2 VS -> SPIR-V 1.5");
+
+    // Real GFX10 RDNA2 Fragment Shader: image_sample + exp mrt0
+    let ps_words: [u32; 5] = [
+        (0x3c << 26) | (0x20 << 18) | (0xf << 8) | (1 << 3),
+        (2 << 26) | (0 << 21) | (2 << 8) | 0,
+        (0x3e << 26) | (1 << 11) | (0 << 4) | 0xf,
+        (5 << 24) | (4 << 16) | (3 << 8) | 2,
+        0xbf81_0000,
+    ];
+    let mut ps_code = Vec::new();
+    for w in ps_words {
+        ps_code.extend_from_slice(&w.to_le_bytes());
+    }
+    let ps_prog = victory_shader::ir::build(&ps_code, false, 8).expect("RDNA2 PS decode");
+    let frag_spv = compile_rdna2_fragment(&ps_prog).expect("RDNA2 PS -> SPIR-V 1.5");
+    // Also verify bindless 65,536-texture variant compiles cleanly!
+    let bindless_spv =
+        compile_rdna2_fragment_bindless(&ps_prog).expect("RDNA2 Bindless PS -> SPIR-V 1.5");
+    assert!(bindless_spv.len() > 40);
+
+    let pipe = GraphicsPipeline::from_vert_frag_textured_desc_buf(
+        &ctx,
+        &vert_spv,
+        &frag_spv,
+        vk::Format::R8G8B8A8_UNORM,
+    )
+    .expect("RDNA2 VS+PS pipeline");
+    let set_layout = pipe.set_layout.expect("set layout");
+
+    let desc_heap = DescriptorBufferHeap::new(&ctx, 64 * 1024).expect("desc heap");
+    desc_heap.write_sampled_image_descriptor(
+        desc_heap.binding_offset(set_layout, 0) as usize,
+        tex.view,
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+    );
+    desc_heap.write_sampler_descriptor(desc_heap.binding_offset(set_layout, 1) as usize, tex.sampler);
+
+    let rt = DynamicRenderTarget::new(&ctx, 64, 64, vk::Format::R8G8B8A8_UNORM).expect("RT");
+    let readback = arena.alloc(64 * 64 * 4, 256).expect("readback");
+
+    let cmd = ring.begin().expect("begin");
+    rt.cmd_transition(
+        cmd,
+        vk::ImageLayout::UNDEFINED,
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        vk::PipelineStageFlags2::TOP_OF_PIPE,
+        vk::AccessFlags2::NONE,
+        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+    );
+    rt.cmd_begin_clear_rendering(cmd, [0.0, 0.0, 0.0, 1.0]);
+    pipe.cmd_bind_and_set_viewport(cmd, 64, 64);
+    desc_heap.cmd_bind(cmd);
+    desc_heap.cmd_set_offset(cmd, vk::PipelineBindPoint::GRAPHICS, pipe.layout, 0, 0);
+    pipe.cmd_draw(cmd, 3);
+    rt.cmd_end_rendering(cmd);
+    rt.cmd_transition(
+        cmd,
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+        vk::PipelineStageFlags2::TRANSFER,
+        vk::AccessFlags2::TRANSFER_READ,
+    );
+    rt.cmd_copy_to_buffer(cmd, arena.buffer, readback.offset);
+    let done = ring.submit(None).expect("submit");
+    ctx.wait_timeline(done, u64::MAX).expect("wait");
+
+    unsafe {
+        let px = readback.as_slice::<u8>(64 * 64 * 4);
+        let at = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 64 + x) * 4;
+            [px[i], px[i + 1], px[i + 2], px[i + 3]]
+        };
+        assert_eq!(at(8, 8), [255, 0, 0, 255]);
+        assert_eq!(at(48, 8), [0, 255, 0, 255]);
+        assert_eq!(at(8, 48), [0, 0, 255, 255]);
+        assert_eq!(at(48, 48), [255, 255, 255, 255]);
+    }
+    println!("REAL RDNA2 Vertex + RDNA2 Fragment (VS+PS) -> RTX 5070: 100% EXACT PASS!");
+}
+
+#[test]
+fn rdna2_mesh_shader_ext_live_render_on_rtx5070() {
+    let ctx = VkContext::new("victory-vk-rdna2-ms-test").expect("Vulkan 1.4 context");
+    assert!(ctx.caps.has_mesh_shader);
+    let arena = RebarArena::new(&ctx, 4 * 1024 * 1024).expect("ReBAR arena");
+    let mut ring = CommandRing::new(&ctx, ctx.queues.graphics, ctx.graphics_queue, 2).expect("ring");
+
+    // Real GFX10 RDNA2 Mesh/NGG Shader:
+    //   v0 = lid -> uses (lid & 3) to write 4 fullscreen triangle vertices via exp pos0,
+    //   and writes packed 10-bit triangle (0, 1, 2) = 0x0020_0400 via exp prim!
+    let ms_words: [u32; 17] = [
+        (0x1a << 25) | (1 << 17) | (0 << 9) | 129,    // v_lshlrev_b32 v1, 1, v0
+        (0x1b << 25) | (1 << 17) | (1 << 9) | 130,    // v_and_b32 v1, 2, v1
+        (0x1b << 25) | (2 << 17) | (0 << 9) | 130,    // v_and_b32 v2, 2, v0
+        (0x3f << 25) | (6 << 17) | (0x06 << 9) | 257, // v_cvt_f32_u32 v6, v1
+        (0x3f << 25) | (7 << 17) | (0x06 << 9) | 258, // v_cvt_f32_u32 v7, v2
+        (0x03 << 25) | (2 << 17) | (6 << 9) | 262,    // v_add_f32 v2, v6, v6
+        (0x03 << 25) | (2 << 17) | (2 << 9) | 243,    // v_add_f32 v2, -1.0, v2
+        (0x03 << 25) | (3 << 17) | (7 << 9) | 263,    // v_add_f32 v3, v7, v7
+        (0x03 << 25) | (3 << 17) | (3 << 9) | 243,    // v_add_f32 v3, -1.0, v3
+        (0x3f << 25) | (4 << 17) | (0x01 << 9) | 128, // v_mov_b32 v4, 0
+        (0x3f << 25) | (5 << 17) | (0x01 << 9) | 242, // v_mov_b32 v5, 1.0
+        (0x3e << 26) | (12 << 4) | 0xf,               // exp pos0 v2, v3, v4, v5
+        (5 << 24) | (4 << 16) | (3 << 8) | 2,
+        (0x3f << 25) | (1 << 17) | (0x01 << 9) | 255, // v_mov_b32 v1, literal(0x0020_0400)
+        0x0020_0400,                                  // tri(0, 1, 2) packed 10-bit
+        (0x3e << 26) | (1 << 11) | (20 << 4) | 0x1,   // exp prim v1 done
+        (1 << 24) | (1 << 16) | (1 << 8) | 1,
+    ];
+    let mut ms_code = Vec::new();
+    for w in ms_words {
+        ms_code.extend_from_slice(&w.to_le_bytes());
+    }
+    ms_code.extend_from_slice(&0xbf81_0000u32.to_le_bytes()); // s_endpgm
+
+    let ms_prog = victory_shader::ir::build(&ms_code, false, 8).expect("RDNA2 MS decode");
+    let mesh_spv = compile_rdna2_mesh(&ms_prog, 4, 1).expect("RDNA2 MS -> SPV_EXT_mesh_shader");
+    let frag_spv = emit_solid_fragment_shader([0.0, 1.0, 0.5, 1.0]);
+
+    let pipe =
+        GraphicsPipeline::from_mesh_frag(&ctx, &mesh_spv, &frag_spv, vk::Format::R8G8B8A8_UNORM)
+            .expect("RDNA2 Mesh Shader pipeline");
+    let rt = DynamicRenderTarget::new(&ctx, 64, 64, vk::Format::R8G8B8A8_UNORM).expect("RT");
+    let readback = arena.alloc(64 * 64 * 4, 256).expect("readback");
+
+    let cmd = ring.begin().expect("begin");
+    rt.cmd_transition(
+        cmd,
+        vk::ImageLayout::UNDEFINED,
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        vk::PipelineStageFlags2::TOP_OF_PIPE,
+        vk::AccessFlags2::NONE,
+        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+    );
+    rt.cmd_begin_clear_rendering(cmd, [0.0, 0.0, 0.0, 1.0]);
+    pipe.cmd_bind_and_set_viewport(cmd, 64, 64);
+    pipe.cmd_draw_mesh_tasks(cmd, 1, 1, 1);
+    rt.cmd_end_rendering(cmd);
+    rt.cmd_transition(
+        cmd,
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+        vk::PipelineStageFlags2::TRANSFER,
+        vk::AccessFlags2::TRANSFER_READ,
+    );
+    rt.cmd_copy_to_buffer(cmd, arena.buffer, readback.offset);
+    let done = ring.submit(None).expect("submit");
+    ctx.wait_timeline(done, u64::MAX).expect("wait");
+
+    unsafe {
+        let px = readback.as_slice::<u8>(64 * 64 * 4);
+        let mid = (32 * 64 + 32) * 4;
+        assert_eq!(px[mid], 0);
+        assert_eq!(px[mid + 1], 255);
+        assert!((px[mid + 2] as i32 - 128).abs() <= 1);
+        assert_eq!(px[mid + 3], 255);
+    }
+    println!("REAL RDNA2 Mesh Shader (exp pos0 + exp prim -> SPV_EXT_mesh_shader) -> RTX 5070: 100% EXACT PASS!");
 }

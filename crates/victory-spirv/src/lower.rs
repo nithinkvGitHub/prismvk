@@ -143,9 +143,44 @@ struct FragIo {
     ty_img: u32,
     ty_samp: u32,
     ty_sampled_img: u32,
+    ty_ptr_uc_img: u32,
+    ty_ptr_uc_samp: u32,
     var_tex: u32,
     var_samp: u32,
     var_out_mrt0: u32,
+    /// True when `var_tex` is `texture2D[65536]` and `var_samp` is `sampler[2048]`
+    /// (indexed via `VK_EXT_descriptor_buffer` SGPR T#/S# indices).
+    bindless: bool,
+}
+
+#[derive(Clone, Copy)]
+struct VertIo {
+    ty_vec4_f32: u32,
+    var_out_pos: u32,
+    var_out_param0: u32,
+    var_out_param1: u32,
+}
+
+#[derive(Clone, Copy)]
+struct MeshIo {
+    ty_vec4_f32: u32,
+    ty_uvec3: u32,
+    ty_ptr_out_vec4: u32,
+    ty_ptr_out_uvec3: u32,
+    var_verts: u32,
+    var_tris: u32,
+    /// Local invocation index (`gl_LocalInvocationIndex`) used as default vertex/prim slot.
+    lid_u32: u32,
+    max_verts: u32,
+    max_prims: u32,
+}
+
+#[derive(Clone, Copy)]
+enum StageIo {
+    Compute,
+    Fragment(FragIo),
+    Vertex(VertIo),
+    Mesh(MeshIo),
 }
 
 struct LowerCtx {
@@ -160,8 +195,7 @@ struct LowerCtx {
     ty_ptr_phys_u32: u32,
     ty_ptr_wg_u32: Option<u32>,
     var_lds: Option<u32>,
-    /// Optional Fragment-stage resources for `image_sample` + `exp mrt0`.
-    frag_io: Option<FragIo>,
+    stage_io: StageIo,
     c_true: u32,
     c_false: u32,
     c_0: u32,
@@ -524,35 +558,134 @@ impl LowerCtx {
             return Ok(());
         }
 
-        // Export (EXP: pos0 / mrt0 / param0..31)
-        if let Fields::Exp { src, .. } = &inst.fields {
-            if let Some(fio) = self.frag_io {
-                let mut ch_f = [self.c_0_f32; 4];
-                for i in 0..4 {
-                    if let Some(op) = src[i] {
-                        let bits = self.load_operand(op);
-                        ch_f[i] = self.b.emit_fn_res(spv::OP_BITCAST, self.ty_f32, &[bits]);
+        // Export (EXP: pos0 / mrt0 / param0..31 / prim)
+        if let Fields::Exp { target, src, .. } = &inst.fields {
+            match self.stage_io {
+                StageIo::Fragment(fio) => {
+                    if *target == 0 {
+                        let mut ch_f = [self.c_0_f32; 4];
+                        for i in 0..4 {
+                            if let Some(op) = src[i] {
+                                let bits = self.load_operand(op);
+                                ch_f[i] = self.b.emit_fn_res(spv::OP_BITCAST, self.ty_f32, &[bits]);
+                            }
+                        }
+                        let col = self.b.emit_fn_res(
+                            spv::OP_COMPOSITE_CONSTRUCT,
+                            fio.ty_vec4_f32,
+                            &[ch_f[0], ch_f[1], ch_f[2], ch_f[3]],
+                        );
+                        self.b.emit_fn(spv::OP_STORE, &[fio.var_out_mrt0, col]);
                     }
                 }
-                let col = self.b.emit_fn_res(
-                    spv::OP_COMPOSITE_CONSTRUCT,
-                    fio.ty_vec4_f32,
-                    &[ch_f[0], ch_f[1], ch_f[2], ch_f[3]],
-                );
-                self.b.emit_fn(spv::OP_STORE, &[fio.var_out_mrt0, col]);
-            } else if let Some(ch0) = src[0] {
-                let val = self.load_operand(ch0);
-                self.store_reg(Reg::V(0), val);
+                StageIo::Vertex(vio) => {
+                    let mut ch_f = [self.c_0_f32; 4];
+                    for i in 0..4 {
+                        if let Some(op) = src[i] {
+                            let bits = self.load_operand(op);
+                            ch_f[i] = self.b.emit_fn_res(spv::OP_BITCAST, self.ty_f32, &[bits]);
+                        }
+                    }
+                    let vec4 = self.b.emit_fn_res(
+                        spv::OP_COMPOSITE_CONSTRUCT,
+                        vio.ty_vec4_f32,
+                        &[ch_f[0], ch_f[1], ch_f[2], ch_f[3]],
+                    );
+                    match *target {
+                        12 => self.b.emit_fn(spv::OP_STORE, &[vio.var_out_pos, vec4]),
+                        32 => self.b.emit_fn(spv::OP_STORE, &[vio.var_out_param0, vec4]),
+                        33 => self.b.emit_fn(spv::OP_STORE, &[vio.var_out_param1, vec4]),
+                        _ => {}
+                    }
+                }
+                StageIo::Mesh(mio) => match *target {
+                    12 => {
+                        // exp pos0 -> gl_MeshVerticesEXT[lid % max_verts].gl_Position
+                        let mut ch_f = [self.c_0_f32; 4];
+                        for i in 0..4 {
+                            if let Some(op) = src[i] {
+                                let bits = self.load_operand(op);
+                                ch_f[i] = self.b.emit_fn_res(spv::OP_BITCAST, self.ty_f32, &[bits]);
+                            }
+                        }
+                        let pos = self.b.emit_fn_res(
+                            spv::OP_COMPOSITE_CONSTRUCT,
+                            mio.ty_vec4_f32,
+                            &[ch_f[0], ch_f[1], ch_f[2], ch_f[3]],
+                        );
+                        let c_max_v = self.const_u32(mio.max_verts);
+                        let v_idx = self
+                            .b
+                            .emit_fn_res(spv::OP_U_MOD, self.ty_u32, &[mio.lid_u32, c_max_v]);
+                        let p = self.b.emit_fn_res(
+                            spv::OP_ACCESS_CHAIN,
+                            mio.ty_ptr_out_vec4,
+                            &[mio.var_verts, v_idx, self.c_0],
+                        );
+                        self.b.emit_fn(spv::OP_STORE, &[p, pos]);
+                    }
+                    20 => {
+                        // exp prim -> RDNA2 NGG 10-bit packed triangle indices:
+                        // i0 = src0 & 0x3FF, i1 = (src0 >> 10) & 0x3FF, i2 = (src0 >> 20) & 0x3FF
+                        let packed = src[0].map(|op| self.load_operand(op)).unwrap_or(self.c_0);
+                        let c_mask10 = self.const_u32(0x3FF);
+                        let c_10 = self.const_u32(10);
+                        let c_20 = self.const_u32(20);
+                        let i0 = self
+                            .b
+                            .emit_fn_res(spv::OP_BITWISE_AND, self.ty_u32, &[packed, c_mask10]);
+                        let s10 = self
+                            .b
+                            .emit_fn_res(spv::OP_SHIFT_RIGHT_LOGICAL, self.ty_u32, &[packed, c_10]);
+                        let i1 = self
+                            .b
+                            .emit_fn_res(spv::OP_BITWISE_AND, self.ty_u32, &[s10, c_mask10]);
+                        let s20 = self
+                            .b
+                            .emit_fn_res(spv::OP_SHIFT_RIGHT_LOGICAL, self.ty_u32, &[packed, c_20]);
+                        let i2 = self
+                            .b
+                            .emit_fn_res(spv::OP_BITWISE_AND, self.ty_u32, &[s20, c_mask10]);
+                        let tri = self.b.emit_fn_res(
+                            spv::OP_COMPOSITE_CONSTRUCT,
+                            mio.ty_uvec3,
+                            &[i0, i1, i2],
+                        );
+                        let c_max_p = self.const_u32(mio.max_prims);
+                        let p_idx = self
+                            .b
+                            .emit_fn_res(spv::OP_U_MOD, self.ty_u32, &[mio.lid_u32, c_max_p]);
+                        let pt = self.b.emit_fn_res(
+                            spv::OP_ACCESS_CHAIN,
+                            mio.ty_ptr_out_uvec3,
+                            &[mio.var_tris, p_idx],
+                        );
+                        self.b.emit_fn(spv::OP_STORE, &[pt, tri]);
+                    }
+                    _ => {}
+                },
+                StageIo::Compute => {
+                    if let Some(ch0) = src[0] {
+                        let val = self.load_operand(ch0);
+                        self.store_reg(Reg::V(0), val);
+                    }
+                }
             }
             return Ok(());
         }
 
-        // Image sample/load (MIMG) — real OpImageSampleImplicitLod in Fragment stage!
+        // Image sample/load (MIMG) — real OpImageSampleImplicitLod in Fragment stage
+        // (supports both direct binding and 65,536-entry VK_EXT_descriptor_buffer bindless SGPR indexing!).
         if let Fields::Image {
-            data, addr, dmask, ..
+            data,
+            addr,
+            rsrc,
+            sampler,
+            dmask,
+            ..
         } = &inst.fields
         {
-            if let (Some(fio), Operand::Vector { reg, .. }) = (self.frag_io, *data) {
+            if let (StageIo::Fragment(fio), Operand::Vector { reg, .. }) = (self.stage_io, *data) {
                 let (u_bits, v_bits) = match addr.as_slice() {
                     [Operand::Vector { reg: ar, .. }] => {
                         (self.load_reg(Reg::V(*ar)), self.load_reg(Reg::V(*ar + 1)))
@@ -565,8 +698,36 @@ impl LowerCtx {
                 let uv = self
                     .b
                     .emit_fn_res(spv::OP_COMPOSITE_CONSTRUCT, fio.ty_vec2_f32, &[uf, vf]);
-                let img = self.b.emit_fn_res(spv::OP_LOAD, fio.ty_img, &[fio.var_tex]);
-                let samp = self.b.emit_fn_res(spv::OP_LOAD, fio.ty_samp, &[fio.var_samp]);
+                let (img, samp) = if fio.bindless {
+                    let raw_t = self.load_operand(*rsrc);
+                    let t_idx = self
+                        .b
+                        .emit_fn_res(spv::OP_BITWISE_AND, self.ty_u32, &[raw_t, self.c_mask16_u32]);
+                    let raw_s = sampler.map(|s| self.load_operand(s)).unwrap_or(self.c_0);
+                    let c_mask11 = self.const_u32(0x7FF);
+                    let s_idx = self
+                        .b
+                        .emit_fn_res(spv::OP_BITWISE_AND, self.ty_u32, &[raw_s, c_mask11]);
+                    let p_img = self.b.emit_fn_res(
+                        spv::OP_ACCESS_CHAIN,
+                        fio.ty_ptr_uc_img,
+                        &[fio.var_tex, t_idx],
+                    );
+                    let p_samp = self.b.emit_fn_res(
+                        spv::OP_ACCESS_CHAIN,
+                        fio.ty_ptr_uc_samp,
+                        &[fio.var_samp, s_idx],
+                    );
+                    (
+                        self.b.emit_fn_res(spv::OP_LOAD, fio.ty_img, &[p_img]),
+                        self.b.emit_fn_res(spv::OP_LOAD, fio.ty_samp, &[p_samp]),
+                    )
+                } else {
+                    (
+                        self.b.emit_fn_res(spv::OP_LOAD, fio.ty_img, &[fio.var_tex]),
+                        self.b.emit_fn_res(spv::OP_LOAD, fio.ty_samp, &[fio.var_samp]),
+                    )
+                };
                 let combined = self
                     .b
                     .emit_fn_res(spv::OP_SAMPLED_IMAGE, fio.ty_sampled_img, &[img, samp]);
@@ -1849,7 +2010,7 @@ pub fn compile_rdna2_compute(
         ty_ptr_phys_u32,
         ty_ptr_wg_u32,
         var_lds,
-        frag_io: None,
+        stage_io: StageIo::Compute,
         c_true,
         c_false,
         c_0,
@@ -1873,86 +2034,7 @@ pub fn compile_rdna2_compute(
         var_vcc,
     };
 
-    if program.blocks.len() == 1 {
-        // Fast straight-line path (zero loop overhead).
-        for inst in &program.blocks[0].insts {
-            ctx.lower_inst(inst)?;
-        }
-    } else {
-        // Structured SPIR-V 1.5 CFG dispatcher: handles arbitrary loops, branches,
-        // early returns, and nested if/else cleanly; NVIDIA ptxas lowers to native BRA.
-        ctx.b.emit_fn(spv::OP_STORE, &[var_pc, ctx.c_0]);
-        ctx.b.emit_fn(spv::OP_STORE, &[var_active, ctx.c_true]);
-
-        let lbl_loop_hdr = ctx.b.fresh_id();
-        let lbl_loop_body = ctx.b.fresh_id();
-        let lbl_loop_cont = ctx.b.fresh_id();
-        let lbl_loop_merge = ctx.b.fresh_id();
-        let lbl_switch_merge = ctx.b.fresh_id();
-        let lbl_default = ctx.b.fresh_id();
-        let blk_labels: Vec<u32> = (0..program.blocks.len())
-            .map(|_| ctx.b.fresh_id())
-            .collect();
-
-        ctx.b.emit_fn(spv::OP_BRANCH, &[lbl_loop_hdr]);
-        ctx.b.emit_fn(spv::OP_LABEL, &[lbl_loop_hdr]);
-        ctx.b.emit_fn(
-            spv::OP_LOOP_MERGE,
-            &[lbl_loop_merge, lbl_loop_cont, spv::LOOP_CTRL_NONE],
-        );
-        let active = ctx.b.emit_fn_res(spv::OP_LOAD, ctx.ty_bool, &[var_active]);
-        ctx.b
-            .emit_fn(spv::OP_BRANCH_CONDITIONAL, &[active, lbl_loop_body, lbl_loop_merge]);
-
-        ctx.b.emit_fn(spv::OP_LABEL, &[lbl_loop_body]);
-        let pc_val = ctx.b.emit_fn_res(spv::OP_LOAD, ctx.ty_u32, &[var_pc]);
-        ctx.b
-            .emit_fn(spv::OP_SELECTION_MERGE, &[lbl_switch_merge, spv::SEL_CTRL_NONE]);
-        let mut sw_ops = vec![pc_val, lbl_default];
-        for (idx, &lbl) in blk_labels.iter().enumerate() {
-            sw_ops.push(idx as u32);
-            sw_ops.push(lbl);
-        }
-        ctx.b.emit_fn(spv::OP_SWITCH, &sw_ops);
-
-        for (idx, blk) in program.blocks.iter().enumerate() {
-            ctx.b.emit_fn(spv::OP_LABEL, &[blk_labels[idx]]);
-            for inst in &blk.insts {
-                ctx.lower_inst(inst)?;
-            }
-            match blk.exit {
-                Exit::Jump(next) => {
-                    let c_next = ctx.const_u32(next as u32);
-                    ctx.b.emit_fn(spv::OP_STORE, &[var_pc, c_next]);
-                }
-                Exit::Branch { taken, not_taken } => {
-                    let cond = ctx.eval_branch_cond(blk);
-                    let c_t = ctx.const_u32(taken as u32);
-                    let c_nt = ctx.const_u32(not_taken as u32);
-                    let next_pc = ctx
-                        .b
-                        .emit_fn_res(spv::OP_SELECT, ctx.ty_u32, &[cond, c_t, c_nt]);
-                    ctx.b.emit_fn(spv::OP_STORE, &[var_pc, next_pc]);
-                }
-                Exit::End | Exit::Indirect => {
-                    ctx.b.emit_fn(spv::OP_STORE, &[var_active, ctx.c_false]);
-                }
-            }
-            ctx.b.emit_fn(spv::OP_BRANCH, &[lbl_switch_merge]);
-        }
-
-        ctx.b.emit_fn(spv::OP_LABEL, &[lbl_default]);
-        ctx.b.emit_fn(spv::OP_STORE, &[var_active, ctx.c_false]);
-        ctx.b.emit_fn(spv::OP_BRANCH, &[lbl_switch_merge]);
-
-        ctx.b.emit_fn(spv::OP_LABEL, &[lbl_switch_merge]);
-        ctx.b.emit_fn(spv::OP_BRANCH, &[lbl_loop_cont]);
-
-        ctx.b.emit_fn(spv::OP_LABEL, &[lbl_loop_cont]);
-        ctx.b.emit_fn(spv::OP_BRANCH, &[lbl_loop_hdr]);
-
-        ctx.b.emit_fn(spv::OP_LABEL, &[lbl_loop_merge]);
-    }
+    ctx.emit_cfg(program, var_pc, var_active)?;
 
     let final_v0 = ctx.load_reg(Reg::V(0));
     ctx.b
@@ -1965,18 +2047,100 @@ pub fn compile_rdna2_compute(
     Ok(ctx.b.finish())
 }
 
-/// Compiles a real RDNA2 (`victory_shader::ir::Program`) Pixel Shader directly to
-/// SPIR-V 1.5 Fragment shader targeting `VK_EXT_descriptor_buffer` + `VK_KHR_dynamic_rendering`:
-/// - `v0, v1` are initialized from `location = 0` interpolated UV (`vec2`).
-/// - `image_sample*` samples `set = 0, binding = 0` (`texture2D`) + `binding = 1` (`sampler`).
-/// - `exp mrt0` writes the 4-channel RGBA output to `location = 0`.
-pub fn compile_rdna2_fragment(program: &ir::Program) -> Result<Vec<u32>, SpirvError> {
-    if program.blocks.is_empty() {
-        return Err(SpirvError::InvalidIr("fragment program has no basic blocks"));
-    }
+impl LowerCtx {
+    /// Emits either straight-line IR (1-block fast path) or a structured SPIR-V 1.5
+    /// `OpLoopMerge` + `OpSwitch` state machine for arbitrary multi-block RDNA2 CFGs.
+    fn emit_cfg(
+        &mut self,
+        program: &ir::Program,
+        var_pc: u32,
+        var_active: u32,
+    ) -> Result<(), SpirvError> {
+        if program.blocks.len() == 1 {
+            for inst in &program.blocks[0].insts {
+                self.lower_inst(inst)?;
+            }
+            return Ok(());
+        }
 
+        self.b.emit_fn(spv::OP_STORE, &[var_pc, self.c_0]);
+        self.b.emit_fn(spv::OP_STORE, &[var_active, self.c_true]);
+
+        let lbl_loop_hdr = self.b.fresh_id();
+        let lbl_loop_body = self.b.fresh_id();
+        let lbl_loop_cont = self.b.fresh_id();
+        let lbl_loop_merge = self.b.fresh_id();
+        let lbl_switch_merge = self.b.fresh_id();
+        let lbl_default = self.b.fresh_id();
+        let blk_labels: Vec<u32> = (0..program.blocks.len())
+            .map(|_| self.b.fresh_id())
+            .collect();
+
+        self.b.emit_fn(spv::OP_BRANCH, &[lbl_loop_hdr]);
+        self.b.emit_fn(spv::OP_LABEL, &[lbl_loop_hdr]);
+        self.b.emit_fn(
+            spv::OP_LOOP_MERGE,
+            &[lbl_loop_merge, lbl_loop_cont, spv::LOOP_CTRL_NONE],
+        );
+        let active = self.b.emit_fn_res(spv::OP_LOAD, self.ty_bool, &[var_active]);
+        self.b
+            .emit_fn(spv::OP_BRANCH_CONDITIONAL, &[active, lbl_loop_body, lbl_loop_merge]);
+
+        self.b.emit_fn(spv::OP_LABEL, &[lbl_loop_body]);
+        let pc_val = self.b.emit_fn_res(spv::OP_LOAD, self.ty_u32, &[var_pc]);
+        self.b
+            .emit_fn(spv::OP_SELECTION_MERGE, &[lbl_switch_merge, spv::SEL_CTRL_NONE]);
+        let mut sw_ops = vec![pc_val, lbl_default];
+        for (idx, &lbl) in blk_labels.iter().enumerate() {
+            sw_ops.push(idx as u32);
+            sw_ops.push(lbl);
+        }
+        self.b.emit_fn(spv::OP_SWITCH, &sw_ops);
+
+        for (idx, blk) in program.blocks.iter().enumerate() {
+            self.b.emit_fn(spv::OP_LABEL, &[blk_labels[idx]]);
+            for inst in &blk.insts {
+                self.lower_inst(inst)?;
+            }
+            match blk.exit {
+                Exit::Jump(next) => {
+                    let c_next = self.const_u32(next as u32);
+                    self.b.emit_fn(spv::OP_STORE, &[var_pc, c_next]);
+                }
+                Exit::Branch { taken, not_taken } => {
+                    let cond = self.eval_branch_cond(blk);
+                    let c_t = self.const_u32(taken as u32);
+                    let c_nt = self.const_u32(not_taken as u32);
+                    let next_pc = self
+                        .b
+                        .emit_fn_res(spv::OP_SELECT, self.ty_u32, &[cond, c_t, c_nt]);
+                    self.b.emit_fn(spv::OP_STORE, &[var_pc, next_pc]);
+                }
+                Exit::End | Exit::Indirect => {
+                    self.b.emit_fn(spv::OP_STORE, &[var_active, self.c_false]);
+                }
+            }
+            self.b.emit_fn(spv::OP_BRANCH, &[lbl_switch_merge]);
+        }
+
+        self.b.emit_fn(spv::OP_LABEL, &[lbl_default]);
+        self.b.emit_fn(spv::OP_STORE, &[var_active, self.c_false]);
+        self.b.emit_fn(spv::OP_BRANCH, &[lbl_switch_merge]);
+
+        self.b.emit_fn(spv::OP_LABEL, &[lbl_switch_merge]);
+        self.b.emit_fn(spv::OP_BRANCH, &[lbl_loop_cont]);
+
+        self.b.emit_fn(spv::OP_LABEL, &[lbl_loop_cont]);
+        self.b.emit_fn(spv::OP_BRANCH, &[lbl_loop_hdr]);
+
+        self.b.emit_fn(spv::OP_LABEL, &[lbl_loop_merge]);
+        Ok(())
+    }
+}
+
+fn collect_program_regs(program: &ir::Program, min_vgprs: u16) -> BTreeSet<Reg> {
     let mut regs = BTreeSet::new();
-    for v in 0..8u16 {
+    for v in 0..min_vgprs {
         regs.insert(Reg::V(v));
     }
     for blk in &program.blocks {
@@ -1993,10 +2157,44 @@ pub fn compile_rdna2_fragment(program: &ir::Program) -> Result<Vec<u32>, SpirvEr
             }
         }
     }
+    regs
+}
+
+/// Compiles a real RDNA2 (`victory_shader::ir::Program`) Pixel Shader directly to
+/// SPIR-V 1.5 Fragment shader targeting `VK_EXT_descriptor_buffer` + `VK_KHR_dynamic_rendering`:
+/// - `v0, v1` are initialized from `location = 0` interpolated UV (`vec2`).
+/// - `image_sample*` samples `set = 0, binding = 0` (`texture2D`) + `binding = 1` (`sampler`).
+/// - `exp mrt0` writes the 4-channel RGBA output to `location = 0`.
+pub fn compile_rdna2_fragment(program: &ir::Program) -> Result<Vec<u32>, SpirvError> {
+    compile_rdna2_fragment_impl(program, false)
+}
+
+/// Compiles a real RDNA2 Pixel Shader targeting the 65,536-texture + 2,048-sampler
+/// bindless `VK_EXT_descriptor_buffer` heap (SGPR `T#`/`S#` descriptor indexing).
+pub fn compile_rdna2_fragment_bindless(program: &ir::Program) -> Result<Vec<u32>, SpirvError> {
+    compile_rdna2_fragment_impl(program, true)
+}
+
+fn compile_rdna2_fragment_impl(
+    program: &ir::Program,
+    bindless: bool,
+) -> Result<Vec<u32>, SpirvError> {
+    if program.blocks.is_empty() {
+        return Err(SpirvError::InvalidIr("fragment program has no basic blocks"));
+    }
+
+    let regs = collect_program_regs(program, 8);
 
     let mut b = ModuleBuilder::new();
     b.capability(spv::CAP_SHADER);
     b.capability(spv::CAP_INT64);
+    b.capability(spv::CAP_GROUP_NON_UNIFORM);
+    b.capability(spv::CAP_GROUP_NON_UNIFORM_BALLOT);
+    b.capability(spv::CAP_GROUP_NON_UNIFORM_SHUFFLE);
+    if bindless {
+        b.capability(spv::CAP_SHADER_NON_UNIFORM);
+        b.capability(spv::CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING);
+    }
     b.capability(spv::CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES);
     b.extension("SPV_KHR_physical_storage_buffer");
     let glsl = b.ext_inst_import("GLSL.std.450");
@@ -2026,10 +2224,26 @@ pub fn compile_rdna2_fragment(program: &ir::Program) -> Result<Vec<u32>, SpirvEr
     b.decorate(var_uv, spv::DEC_LOCATION, &[0]);
     let var_out_mrt0 = b.global_variable(ty_ptr_out_vec4, spv::STORAGE_OUTPUT);
     b.decorate(var_out_mrt0, spv::DEC_LOCATION, &[0]);
-    let var_tex = b.global_variable(ty_ptr_uc_img, spv::STORAGE_UNIFORM_CONSTANT);
+
+    let (var_tex, var_samp) = if bindless {
+        let c_65536 = b.constant_u32(ty_u32, 65_536);
+        let c_2048 = b.constant_u32(ty_u32, 2_048);
+        let ty_arr_img = b.type_array(ty_img, c_65536);
+        let ty_arr_samp = b.type_array(ty_samp, c_2048);
+        let ty_ptr_arr_img = b.type_pointer(spv::STORAGE_UNIFORM_CONSTANT, ty_arr_img);
+        let ty_ptr_arr_samp = b.type_pointer(spv::STORAGE_UNIFORM_CONSTANT, ty_arr_samp);
+        (
+            b.global_variable(ty_ptr_arr_img, spv::STORAGE_UNIFORM_CONSTANT),
+            b.global_variable(ty_ptr_arr_samp, spv::STORAGE_UNIFORM_CONSTANT),
+        )
+    } else {
+        (
+            b.global_variable(ty_ptr_uc_img, spv::STORAGE_UNIFORM_CONSTANT),
+            b.global_variable(ty_ptr_uc_samp, spv::STORAGE_UNIFORM_CONSTANT),
+        )
+    };
     b.decorate(var_tex, spv::DEC_DESCRIPTOR_SET, &[0]);
     b.decorate(var_tex, spv::DEC_BINDING, &[0]);
-    let var_samp = b.global_variable(ty_ptr_uc_samp, spv::STORAGE_UNIFORM_CONSTANT);
     b.decorate(var_samp, spv::DEC_DESCRIPTOR_SET, &[0]);
     b.decorate(var_samp, spv::DEC_BINDING, &[1]);
 
@@ -2069,6 +2283,8 @@ pub fn compile_rdna2_fragment(program: &ir::Program) -> Result<Vec<u32>, SpirvEr
     }
     let var_scc = b.emit_fn_res(spv::OP_VARIABLE, ty_ptr_fn_bool, &[spv::STORAGE_FUNCTION]);
     let var_vcc = b.emit_fn_res(spv::OP_VARIABLE, ty_ptr_fn_bool, &[spv::STORAGE_FUNCTION]);
+    let var_pc = b.emit_fn_res(spv::OP_VARIABLE, ty_ptr_fn_u32, &[spv::STORAGE_FUNCTION]);
+    let var_active = b.emit_fn_res(spv::OP_VARIABLE, ty_ptr_fn_bool, &[spv::STORAGE_FUNCTION]);
 
     // Initialize v0 = uv.x, v1 = uv.y
     let uv = b.emit_fn_res(spv::OP_LOAD, ty_vec2_f32, &[var_uv]);
@@ -2108,15 +2324,18 @@ pub fn compile_rdna2_fragment(program: &ir::Program) -> Result<Vec<u32>, SpirvEr
         ty_ptr_phys_u32,
         ty_ptr_wg_u32: None,
         var_lds: None,
-        frag_io: Some(FragIo {
+        stage_io: StageIo::Fragment(FragIo {
             ty_vec2_f32,
             ty_vec4_f32,
             ty_img,
             ty_samp,
             ty_sampled_img,
+            ty_ptr_uc_img,
+            ty_ptr_uc_samp,
             var_tex,
             var_samp,
             var_out_mrt0,
+            bindless,
         }),
         c_true,
         c_false,
@@ -2141,9 +2360,376 @@ pub fn compile_rdna2_fragment(program: &ir::Program) -> Result<Vec<u32>, SpirvEr
         var_vcc,
     };
 
-    for inst in &program.blocks[0].insts {
-        ctx.lower_inst(inst)?;
+    ctx.emit_cfg(program, var_pc, var_active)?;
+
+    ctx.b.emit_fn(spv::OP_RETURN, &[]);
+    ctx.b.emit_fn(spv::OP_FUNCTION_END, &[]);
+    Ok(ctx.b.finish())
+}
+
+/// Compiles a real RDNA2 (`victory_shader::ir::Program`) Vertex Shader directly to
+/// SPIR-V 1.5 Vertex shader targeting `VK_KHR_dynamic_rendering` + `PhysicalStorageBuffer64`:
+/// - `v0` is initialized from `gl_VertexIndex` (`BUILTIN_VERTEX_INDEX`).
+/// - `exp pos0` (`target == 12`) writes `gl_Position`.
+/// - `exp param0` (`target == 32`) writes `location = 0` (`vec4`), `exp param1` (`33`) writes `location = 1`.
+pub fn compile_rdna2_vertex(program: &ir::Program) -> Result<Vec<u32>, SpirvError> {
+    if program.blocks.is_empty() {
+        return Err(SpirvError::InvalidIr("vertex program has no basic blocks"));
     }
+
+    let regs = collect_program_regs(program, 8);
+
+    let mut b = ModuleBuilder::new();
+    b.capability(spv::CAP_SHADER);
+    b.capability(spv::CAP_INT64);
+    b.capability(spv::CAP_GROUP_NON_UNIFORM);
+    b.capability(spv::CAP_GROUP_NON_UNIFORM_BALLOT);
+    b.capability(spv::CAP_GROUP_NON_UNIFORM_SHUFFLE);
+    b.capability(spv::CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES);
+    b.extension("SPV_KHR_physical_storage_buffer");
+    let glsl = b.ext_inst_import("GLSL.std.450");
+    b.memory_model(spv::ADDR_PHYSICAL_STORAGE_BUFFER_64, spv::MEM_GLSL450);
+
+    let ty_void = b.type_void();
+    let ty_bool = b.type_bool();
+    let ty_u32 = b.type_int(32, 0);
+    let ty_i32 = b.type_int(32, 1);
+    let ty_u64 = b.type_int(64, 0);
+    let ty_f32 = b.type_float(32);
+    let ty_vec2_f32 = b.type_vector(ty_f32, 2);
+    let ty_vec4_f32 = b.type_vector(ty_f32, 4);
+
+    let ty_ptr_in_i32 = b.type_pointer(spv::STORAGE_INPUT, ty_i32);
+    let ty_ptr_out_vec4 = b.type_pointer(spv::STORAGE_OUTPUT, ty_vec4_f32);
+    let ty_ptr_phys_u32 = b.type_pointer(spv::STORAGE_PHYSICAL_STORAGE_BUFFER, ty_u32);
+    let ty_ptr_fn_u32 = b.type_pointer(spv::STORAGE_FUNCTION, ty_u32);
+    let ty_ptr_fn_bool = b.type_pointer(spv::STORAGE_FUNCTION, ty_bool);
+
+    let var_vid = b.global_variable(ty_ptr_in_i32, spv::STORAGE_INPUT);
+    b.decorate(var_vid, spv::DEC_BUILTIN, &[spv::BUILTIN_VERTEX_INDEX]);
+    let var_out_pos = b.global_variable(ty_ptr_out_vec4, spv::STORAGE_OUTPUT);
+    b.decorate(var_out_pos, spv::DEC_BUILTIN, &[spv::BUILTIN_POSITION]);
+    let var_out_param0 = b.global_variable(ty_ptr_out_vec4, spv::STORAGE_OUTPUT);
+    b.decorate(var_out_param0, spv::DEC_LOCATION, &[0]);
+    let var_out_param1 = b.global_variable(ty_ptr_out_vec4, spv::STORAGE_OUTPUT);
+    b.decorate(var_out_param1, spv::DEC_LOCATION, &[1]);
+
+    let c_true = b.constant_true(ty_bool);
+    let c_false = b.constant_false(ty_bool);
+    let c_0 = b.constant_u32(ty_u32, 0);
+    let c_2 = b.constant_u32(ty_u32, 2);
+    let c_0_u64 = b.constant_u64(ty_u64, 0);
+    let c_32_u64 = b.constant_u64(ty_u64, 32);
+    let c_mask16_u32 = b.constant_u32(ty_u32, 0x0000_FFFF);
+    let c_0_f32 = b.constant_f32(ty_f32, 0.0);
+    let c_1_f32 = b.constant_f32(ty_f32, 1.0);
+    let c_2_f32 = b.constant_f32(ty_f32, 2.0);
+    let c_4_f32 = b.constant_f32(ty_f32, 4.0);
+    let c_half_f32 = b.constant_f32(ty_f32, 0.5);
+    let c_2pi_f32 = b.constant_f32(ty_f32, std::f32::consts::TAU);
+    let c_scope_wg = b.constant_u32(ty_u32, spv::SCOPE_WORKGROUP);
+    let c_scope_sg = b.constant_u32(ty_u32, spv::SCOPE_SUBGROUP);
+    let c_sem_wg = b.constant_u32(
+        ty_u32,
+        spv::MEM_SEM_ACQUIRE_RELEASE | spv::MEM_SEM_WORKGROUP_MEMORY,
+    );
+
+    let ty_fn = b.type_function(ty_void, &[]);
+    let fn_main = b.fresh_id();
+    b.entry_point(
+        spv::EXEC_MODEL_VERTEX,
+        fn_main,
+        "main",
+        &[var_vid, var_out_pos, var_out_param0, var_out_param1],
+    );
+
+    b.emit_fn(spv::OP_FUNCTION, &[ty_void, fn_main, spv::FUNC_CTRL_NONE, ty_fn]);
+    let lbl_entry = b.fresh_id();
+    b.emit_fn(spv::OP_LABEL, &[lbl_entry]);
+
+    let mut reg_vars = HashMap::new();
+    for &r in &regs {
+        let v = b.emit_fn_res(spv::OP_VARIABLE, ty_ptr_fn_u32, &[spv::STORAGE_FUNCTION]);
+        reg_vars.insert(r, v);
+    }
+    let var_scc = b.emit_fn_res(spv::OP_VARIABLE, ty_ptr_fn_bool, &[spv::STORAGE_FUNCTION]);
+    let var_vcc = b.emit_fn_res(spv::OP_VARIABLE, ty_ptr_fn_bool, &[spv::STORAGE_FUNCTION]);
+    let var_pc = b.emit_fn_res(spv::OP_VARIABLE, ty_ptr_fn_u32, &[spv::STORAGE_FUNCTION]);
+    let var_active = b.emit_fn_res(spv::OP_VARIABLE, ty_ptr_fn_bool, &[spv::STORAGE_FUNCTION]);
+
+    let vid_i32 = b.emit_fn_res(spv::OP_LOAD, ty_i32, &[var_vid]);
+    let vid_u32 = b.emit_fn_res(spv::OP_BITCAST, ty_u32, &[vid_i32]);
+
+    for (&r, &var) in &reg_vars {
+        let init = match r {
+            Reg::V(0) => vid_u32,
+            _ => c_0,
+        };
+        b.emit_fn(spv::OP_STORE, &[var, init]);
+    }
+    b.emit_fn(spv::OP_STORE, &[var_scc, c_false]);
+    b.emit_fn(spv::OP_STORE, &[var_vcc, c_false]);
+
+    let mut u32_consts = HashMap::new();
+    u32_consts.insert(0, c_0);
+    u32_consts.insert(2, c_2);
+    u32_consts.insert(0x0000_FFFF, c_mask16_u32);
+    let mut u64_consts = HashMap::new();
+    u64_consts.insert(0, c_0_u64);
+    u64_consts.insert(32, c_32_u64);
+
+    let mut ctx = LowerCtx {
+        b,
+        glsl,
+        ty_bool,
+        ty_u32,
+        ty_i32,
+        ty_u64,
+        ty_f32,
+        ty_vec2_f32,
+        ty_ptr_phys_u32,
+        ty_ptr_wg_u32: None,
+        var_lds: None,
+        stage_io: StageIo::Vertex(VertIo {
+            ty_vec4_f32,
+            var_out_pos,
+            var_out_param0,
+            var_out_param1,
+        }),
+        c_true,
+        c_false,
+        c_0,
+        c_2,
+        c_0_u64,
+        c_32_u64,
+        c_mask16_u32,
+        c_0_f32,
+        c_1_f32,
+        c_2_f32,
+        c_4_f32,
+        c_half_f32,
+        c_2pi_f32,
+        c_scope_wg,
+        c_scope_sg,
+        c_sem_wg,
+        u32_consts,
+        u64_consts,
+        reg_vars,
+        var_scc,
+        var_vcc,
+    };
+
+    ctx.emit_cfg(program, var_pc, var_active)?;
+
+    ctx.b.emit_fn(spv::OP_RETURN, &[]);
+    ctx.b.emit_fn(spv::OP_FUNCTION_END, &[]);
+    Ok(ctx.b.finish())
+}
+
+/// Compiles a real RDNA2 (`victory_shader::ir::Program`) Mesh / NGG Shader directly to
+/// native `SPV_EXT_mesh_shader` (`VK_EXT_mesh_shader`) SPIR-V 1.5:
+/// - Runs 1 Warp32 (`LocalSize(32, 1, 1)`) with `v0 = gl_LocalInvocationIndex`.
+/// - `exp pos0` (`target == 12`) writes `gl_MeshVerticesEXT[lid % max_verts].gl_Position`.
+/// - `exp prim` (`target == 20`) unpacks RDNA2 NGG 10-bit triangle indices into
+///   `gl_PrimitiveTriangleIndicesEXT[lid % max_prims]`.
+pub fn compile_rdna2_mesh(
+    program: &ir::Program,
+    max_verts: u32,
+    max_prims: u32,
+) -> Result<Vec<u32>, SpirvError> {
+    if program.blocks.is_empty() {
+        return Err(SpirvError::InvalidIr("mesh program has no basic blocks"));
+    }
+
+    let max_verts = max_verts.clamp(3, 256);
+    let max_prims = max_prims.clamp(1, 256);
+    let regs = collect_program_regs(program, 8);
+
+    let mut b = ModuleBuilder::new();
+    b.capability(spv::CAP_SHADER);
+    b.capability(spv::CAP_INT64);
+    b.capability(spv::CAP_GROUP_NON_UNIFORM);
+    b.capability(spv::CAP_GROUP_NON_UNIFORM_BALLOT);
+    b.capability(spv::CAP_GROUP_NON_UNIFORM_SHUFFLE);
+    b.capability(spv::CAP_MESH_SHADING_EXT);
+    b.capability(spv::CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES);
+    b.extension("SPV_EXT_mesh_shader");
+    b.extension("SPV_KHR_physical_storage_buffer");
+    let glsl = b.ext_inst_import("GLSL.std.450");
+    b.memory_model(spv::ADDR_PHYSICAL_STORAGE_BUFFER_64, spv::MEM_GLSL450);
+
+    let ty_void = b.type_void();
+    let ty_bool = b.type_bool();
+    let ty_u32 = b.type_int(32, 0);
+    let ty_i32 = b.type_int(32, 1);
+    let ty_u64 = b.type_int(64, 0);
+    let ty_f32 = b.type_float(32);
+    let ty_vec2_f32 = b.type_vector(ty_f32, 2);
+    let ty_vec4_f32 = b.type_vector(ty_f32, 4);
+    let ty_uvec3 = b.type_vector(ty_u32, 3);
+
+    let c_max_v = b.constant_u32(ty_u32, max_verts);
+    let c_max_p = b.constant_u32(ty_u32, max_prims);
+
+    // gl_MeshVerticesEXT[max_verts] { vec4 gl_Position; }
+    let ty_per_vert = b.type_struct(&[ty_vec4_f32]);
+    b.decorate(ty_per_vert, spv::DEC_BLOCK, &[]);
+    b.member_decorate(ty_per_vert, 0, spv::DEC_BUILTIN, &[spv::BUILTIN_POSITION]);
+    let ty_arr_verts = b.type_array(ty_per_vert, c_max_v);
+    let ty_ptr_out_verts = b.type_pointer(spv::STORAGE_OUTPUT, ty_arr_verts);
+    let ty_ptr_out_vec4 = b.type_pointer(spv::STORAGE_OUTPUT, ty_vec4_f32);
+    let var_verts = b.global_variable(ty_ptr_out_verts, spv::STORAGE_OUTPUT);
+
+    // gl_PrimitiveTriangleIndicesEXT[max_prims]
+    let ty_arr_tris = b.type_array(ty_uvec3, c_max_p);
+    let ty_ptr_out_tris = b.type_pointer(spv::STORAGE_OUTPUT, ty_arr_tris);
+    let ty_ptr_out_uvec3 = b.type_pointer(spv::STORAGE_OUTPUT, ty_uvec3);
+    let var_tris = b.global_variable(ty_ptr_out_tris, spv::STORAGE_OUTPUT);
+    b.decorate(
+        var_tris,
+        spv::DEC_BUILTIN,
+        &[spv::BUILTIN_PRIMITIVE_TRIANGLE_INDICES_EXT],
+    );
+
+    let ty_ptr_in_u32 = b.type_pointer(spv::STORAGE_INPUT, ty_u32);
+    let ty_ptr_in_uvec3 = b.type_pointer(spv::STORAGE_INPUT, ty_uvec3);
+    let var_lid = b.global_variable(ty_ptr_in_u32, spv::STORAGE_INPUT);
+    b.decorate(var_lid, spv::DEC_BUILTIN, &[spv::BUILTIN_LOCAL_INVOCATION_INDEX]);
+    let var_wgid = b.global_variable(ty_ptr_in_uvec3, spv::STORAGE_INPUT);
+    b.decorate(var_wgid, spv::DEC_BUILTIN, &[spv::BUILTIN_WORKGROUP_ID]);
+
+    // Optional Workgroup LDS (4096 dwords = 16 KB) for meshlet vertex staging
+    let c_lds_len = b.constant_u32(ty_u32, 4096);
+    let ty_lds_arr = b.type_array(ty_u32, c_lds_len);
+    let ty_ptr_wg_arr = b.type_pointer(spv::STORAGE_WORKGROUP, ty_lds_arr);
+    let ty_ptr_wg_u32 = b.type_pointer(spv::STORAGE_WORKGROUP, ty_u32);
+    let var_lds = b.global_variable(ty_ptr_wg_arr, spv::STORAGE_WORKGROUP);
+
+    let ty_ptr_phys_u32 = b.type_pointer(spv::STORAGE_PHYSICAL_STORAGE_BUFFER, ty_u32);
+    let ty_ptr_fn_u32 = b.type_pointer(spv::STORAGE_FUNCTION, ty_u32);
+    let ty_ptr_fn_bool = b.type_pointer(spv::STORAGE_FUNCTION, ty_bool);
+
+    let c_true = b.constant_true(ty_bool);
+    let c_false = b.constant_false(ty_bool);
+    let c_0 = b.constant_u32(ty_u32, 0);
+    let c_2 = b.constant_u32(ty_u32, 2);
+    let c_0_u64 = b.constant_u64(ty_u64, 0);
+    let c_32_u64 = b.constant_u64(ty_u64, 32);
+    let c_mask16_u32 = b.constant_u32(ty_u32, 0x0000_FFFF);
+    let c_0_f32 = b.constant_f32(ty_f32, 0.0);
+    let c_1_f32 = b.constant_f32(ty_f32, 1.0);
+    let c_2_f32 = b.constant_f32(ty_f32, 2.0);
+    let c_4_f32 = b.constant_f32(ty_f32, 4.0);
+    let c_half_f32 = b.constant_f32(ty_f32, 0.5);
+    let c_2pi_f32 = b.constant_f32(ty_f32, std::f32::consts::TAU);
+    let c_scope_wg = b.constant_u32(ty_u32, spv::SCOPE_WORKGROUP);
+    let c_scope_sg = b.constant_u32(ty_u32, spv::SCOPE_SUBGROUP);
+    let c_sem_wg = b.constant_u32(
+        ty_u32,
+        spv::MEM_SEM_ACQUIRE_RELEASE | spv::MEM_SEM_WORKGROUP_MEMORY,
+    );
+
+    let ty_fn = b.type_function(ty_void, &[]);
+    let fn_main = b.fresh_id();
+    b.entry_point(
+        spv::EXEC_MODEL_MESH_EXT,
+        fn_main,
+        "main",
+        &[var_lid, var_wgid, var_verts, var_tris],
+    );
+    b.execution_mode(fn_main, spv::EXEC_MODE_LOCAL_SIZE, &[32, 1, 1]);
+    b.execution_mode(fn_main, spv::EXEC_MODE_OUTPUT_VERTICES, &[max_verts]);
+    b.execution_mode(fn_main, spv::EXEC_MODE_OUTPUT_PRIMITIVES_EXT, &[max_prims]);
+    b.execution_mode(fn_main, spv::EXEC_MODE_OUTPUT_TRIANGLES_EXT, &[]);
+
+    b.emit_fn(spv::OP_FUNCTION, &[ty_void, fn_main, spv::FUNC_CTRL_NONE, ty_fn]);
+    let lbl_entry = b.fresh_id();
+    b.emit_fn(spv::OP_LABEL, &[lbl_entry]);
+
+    let mut reg_vars = HashMap::new();
+    for &r in &regs {
+        let v = b.emit_fn_res(spv::OP_VARIABLE, ty_ptr_fn_u32, &[spv::STORAGE_FUNCTION]);
+        reg_vars.insert(r, v);
+    }
+    let var_scc = b.emit_fn_res(spv::OP_VARIABLE, ty_ptr_fn_bool, &[spv::STORAGE_FUNCTION]);
+    let var_vcc = b.emit_fn_res(spv::OP_VARIABLE, ty_ptr_fn_bool, &[spv::STORAGE_FUNCTION]);
+    let var_pc = b.emit_fn_res(spv::OP_VARIABLE, ty_ptr_fn_u32, &[spv::STORAGE_FUNCTION]);
+    let var_active = b.emit_fn_res(spv::OP_VARIABLE, ty_ptr_fn_bool, &[spv::STORAGE_FUNCTION]);
+
+    b.emit_fn(spv::OP_SET_MESH_OUTPUTS_EXT, &[c_max_v, c_max_p]);
+
+    let lid_u32 = b.emit_fn_res(spv::OP_LOAD, ty_u32, &[var_lid]);
+    let wgid_vec = b.emit_fn_res(spv::OP_LOAD, ty_uvec3, &[var_wgid]);
+    let wgid_x = b.emit_fn_res(spv::OP_COMPOSITE_EXTRACT, ty_u32, &[wgid_vec, 0]);
+
+    for (&r, &var) in &reg_vars {
+        let init = match r {
+            Reg::V(0) => lid_u32,
+            Reg::S(0) => wgid_x,
+            _ => c_0,
+        };
+        b.emit_fn(spv::OP_STORE, &[var, init]);
+    }
+    b.emit_fn(spv::OP_STORE, &[var_scc, c_false]);
+    b.emit_fn(spv::OP_STORE, &[var_vcc, c_false]);
+
+    let mut u32_consts = HashMap::new();
+    u32_consts.insert(0, c_0);
+    u32_consts.insert(2, c_2);
+    u32_consts.insert(max_verts, c_max_v);
+    u32_consts.insert(max_prims, c_max_p);
+    u32_consts.insert(0x0000_FFFF, c_mask16_u32);
+    let mut u64_consts = HashMap::new();
+    u64_consts.insert(0, c_0_u64);
+    u64_consts.insert(32, c_32_u64);
+
+    let mut ctx = LowerCtx {
+        b,
+        glsl,
+        ty_bool,
+        ty_u32,
+        ty_i32,
+        ty_u64,
+        ty_f32,
+        ty_vec2_f32,
+        ty_ptr_phys_u32,
+        ty_ptr_wg_u32: Some(ty_ptr_wg_u32),
+        var_lds: Some(var_lds),
+        stage_io: StageIo::Mesh(MeshIo {
+            ty_vec4_f32,
+            ty_uvec3,
+            ty_ptr_out_vec4,
+            ty_ptr_out_uvec3,
+            var_verts,
+            var_tris,
+            lid_u32,
+            max_verts,
+            max_prims,
+        }),
+        c_true,
+        c_false,
+        c_0,
+        c_2,
+        c_0_u64,
+        c_32_u64,
+        c_mask16_u32,
+        c_0_f32,
+        c_1_f32,
+        c_2_f32,
+        c_4_f32,
+        c_half_f32,
+        c_2pi_f32,
+        c_scope_wg,
+        c_scope_sg,
+        c_sem_wg,
+        u32_consts,
+        u64_consts,
+        reg_vars,
+        var_scc,
+        var_vcc,
+    };
+
+    ctx.emit_cfg(program, var_pc, var_active)?;
 
     ctx.b.emit_fn(spv::OP_RETURN, &[]);
     ctx.b.emit_fn(spv::OP_FUNCTION_END, &[]);

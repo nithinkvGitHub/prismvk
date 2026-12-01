@@ -32,6 +32,7 @@ pub use graphics::{
 };
 pub use lower::{
     ComputeKernelConfig, compile_rdna2_compute, compile_rdna2_fragment,
+    compile_rdna2_fragment_bindless, compile_rdna2_mesh, compile_rdna2_vertex,
     emit_rebar_fma_benchmark_kernel,
 };
 pub use rt::emit_ray_query_test_kernel;
