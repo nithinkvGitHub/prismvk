@@ -7,7 +7,10 @@ use victory_spirv::{
     ComputeKernelConfig, compile_rdna2_compute, emit_rebar_fma_benchmark_kernel,
 };
 use victory_vk::pipeline::ComputePushArgs;
-use victory_vk::{BarrierBatch, CommandRing, ComputePipeline, RebarArena, SparseTexturePool, VkContext};
+use victory_vk::{
+    BarrierBatch, CommandRing, ComputePipeline, DescriptorBufferHeap, DynamicRenderTarget,
+    RebarArena, SparseTexturePool, VkContext,
+};
 
 #[test]
 fn rtx5070_rebar_async_compute_fma_1m_elements() {
@@ -328,4 +331,144 @@ fn rdna2_lds_shared_memory_barrier_on_rtx5070() {
         }
     }
     println!("RDNA2 LDS (ds_write_b32 + s_barrier + ds_read_b32) -> RTX 5070: 256/256 PASS!");
+}
+
+#[test]
+fn rdna2_smem_s_load_dword_rebar_pointer_on_rtx5070() {
+    let ctx = VkContext::new("victory-vk-smem-test").expect("Vulkan 1.4 context");
+    let arena = RebarArena::new(&ctx, 4 * 1024 * 1024).expect("ReBAR arena");
+
+    // Real GFX10 RDNA2 SMEM load from 64-bit ReBAR GPU VA in s[0:1] (push.src_va):
+    //   s_load_dword s4, s[0:1], 0x0  (SMEM: w0 = (0x3d << 26) | (op=0x00 << 18) | (sdata=4 << 6) | (sbase=0/2),
+    //                                        w1 = (soffset=0x7f << 25) | offset=0)
+    //   v_add_f32_e32 v0, s4, v0      (VOP2: op=0x03, vdst=0, vsrc1=0, src0=4 (s4))
+    //   s_endpgm
+    let smem_w0: u32 = (0x3d << 26) | (4 << 6) | 0;
+    let smem_w1: u32 = (0x7f << 25) | 0;
+    let add_s4: u32 = (0x03 << 25) | (0 << 17) | (0 << 9) | 4;
+    let endpgm: u32 = 0xbf81_0000;
+    let mut code = Vec::new();
+    for w in [smem_w0, smem_w1, add_s4, endpgm] {
+        code.extend_from_slice(&w.to_le_bytes());
+    }
+
+    let prog = victory_shader::ir::build(&code, false, 4).expect("RDNA2 SMEM decode -> IR");
+    let spirv = compile_rdna2_compute(&prog, ComputeKernelConfig::default())
+        .expect("RDNA2 SMEM -> SPIR-V 1.5");
+    let pipe = ComputePipeline::from_spirv(
+        &ctx,
+        &spirv,
+        "main",
+        std::mem::size_of::<ComputePushArgs>() as u32,
+    )
+    .expect("RTX 5070 SMEM SPIR-V pipeline");
+
+    let count = 4096usize;
+    let mut src = arena.alloc((count * 4) as u64, 256).expect("src");
+    let dst = arena.alloc((count * 4) as u64, 256).expect("dst");
+    unsafe {
+        let s = src.as_slice_mut::<f32>(count);
+        s[0] = 42.5; // loaded by s_load_dword s4, s[0:1], 0x0!
+        for i in 1..count {
+            s[i] = i as f32;
+        }
+    }
+
+    let mut ring = CommandRing::new(&ctx, ctx.queues.async_compute, ctx.compute_queue, 2).expect("ring");
+    let cmd = ring.begin().expect("begin");
+    let args = ComputePushArgs {
+        src_va: src.gpu_va,
+        dst_va: dst.gpu_va,
+        count: count as u32,
+        flags: 0,
+    };
+    pipe.record_dispatch(cmd, &args, (count as u32 + 63) / 64, 1, 1);
+    let mut barriers = BarrierBatch::new();
+    barriers.push_compute_to_host_barrier();
+    barriers.flush(&ctx.device, cmd);
+    let done = ring.submit(None).expect("submit");
+    ctx.wait_timeline(done, u64::MAX).expect("wait");
+
+    unsafe {
+        let out = dst.as_slice::<f32>(count);
+        assert_eq!(out[0].to_bits(), (42.5f32 + 42.5f32).to_bits());
+        for i in 1..count {
+            let expected = (i as f32) + 42.5;
+            assert_eq!(out[i].to_bits(), expected.to_bits(), "SMEM mismatch at {i}");
+        }
+    }
+    println!("RDNA2 s_load_dword (64-bit ReBAR VA) -> SPIR-V 1.5 -> RTX 5070: 4096/4096 bit-exact PASS!");
+}
+
+#[test]
+fn vk_ext_descriptor_buffer_rebar_bind_on_rtx5070() {
+    let ctx = VkContext::new("victory-vk-descbuf-test").expect("Vulkan 1.4 context");
+    assert!(ctx.caps.has_descriptor_buffer, "RTX 5070 must support VK_EXT_descriptor_buffer");
+
+    let arena = RebarArena::new(&ctx, 1024 * 1024).expect("ReBAR arena");
+    let alloc = arena.alloc(4096, 256).expect("alloc");
+
+    let desc_heap = DescriptorBufferHeap::new(&ctx, 64 * 1024).expect("DescriptorBufferHeap");
+    println!(
+        "VK_EXT_descriptor_buffer sizes: sampled_img={}B, ubo={}B, ssbo={}B, sampler={}B, align={}B",
+        desc_heap.sizes.sampled_image,
+        desc_heap.sizes.uniform_buffer,
+        desc_heap.sizes.storage_buffer,
+        desc_heap.sizes.sampler,
+        desc_heap.sizes.alignment,
+    );
+    desc_heap.write_storage_buffer_descriptor(0, alloc.gpu_va, alloc.size);
+
+    let mut ring = CommandRing::new(&ctx, ctx.queues.async_compute, ctx.compute_queue, 2).expect("ring");
+    let cmd = ring.begin().expect("begin");
+    desc_heap.cmd_bind(cmd);
+    let done = ring.submit(None).expect("submit");
+    ctx.wait_timeline(done, u64::MAX).expect("wait");
+    println!("VK_EXT_descriptor_buffer ReBAR write + bind PASS!");
+}
+
+#[test]
+fn vk_khr_dynamic_rendering_clear_and_readback_on_rtx5070() {
+    let ctx = VkContext::new("victory-vk-dynrender-test").expect("Vulkan 1.4 context");
+    let arena = RebarArena::new(&ctx, 4 * 1024 * 1024).expect("ReBAR arena");
+    let rt = DynamicRenderTarget::new(&ctx, 256, 256, vk::Format::R8G8B8A8_UNORM)
+        .expect("DynamicRenderTarget");
+    let readback = arena.alloc(256 * 256 * 4, 256).expect("readback");
+
+    let mut ring = CommandRing::new(&ctx, ctx.queues.graphics, ctx.graphics_queue, 2).expect("ring");
+    let cmd = ring.begin().expect("begin");
+
+    rt.cmd_transition(
+        cmd,
+        vk::ImageLayout::UNDEFINED,
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        vk::PipelineStageFlags2::TOP_OF_PIPE,
+        vk::AccessFlags2::NONE,
+        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+    );
+    rt.cmd_begin_clear_rendering(cmd, [1.0, 0.5, 0.25, 1.0]);
+    rt.cmd_end_rendering(cmd);
+    rt.cmd_transition(
+        cmd,
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+        vk::PipelineStageFlags2::TRANSFER,
+        vk::AccessFlags2::TRANSFER_READ,
+    );
+    rt.cmd_copy_to_buffer(cmd, arena.buffer, readback.offset);
+
+    let done = ring.submit(None).expect("submit");
+    ctx.wait_timeline(done, u64::MAX).expect("wait");
+
+    unsafe {
+        let px = readback.as_slice::<u8>(256 * 256 * 4);
+        assert_eq!(px[0], 255);
+        assert!((px[1] as i32 - 128).abs() <= 1);
+        assert!((px[2] as i32 - 64).abs() <= 1);
+        assert_eq!(px[3], 255);
+    }
+    println!("VK_KHR_dynamic_rendering clear + Synchronization2 + ReBAR readback PASS!");
 }

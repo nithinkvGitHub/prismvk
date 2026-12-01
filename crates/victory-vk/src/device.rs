@@ -243,11 +243,22 @@ impl VkContext {
             .sparse_binding(true)
             .sparse_residency_image2_d(true);
 
-        let device_create = vk::DeviceCreateInfo::default()
+        let mut enabled_exts: Vec<*const i8> = Vec::new();
+        let mut desc_buf_features =
+            vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default().descriptor_buffer(true);
+        if caps.has_descriptor_buffer {
+            enabled_exts.push(ash::ext::descriptor_buffer::NAME.as_ptr());
+        }
+
+        let mut device_create = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_infos)
+            .enabled_extension_names(&enabled_exts)
             .enabled_features(&core_features)
             .push_next(&mut features12)
             .push_next(&mut features13);
+        if caps.has_descriptor_buffer {
+            device_create = device_create.push_next(&mut desc_buf_features);
+        }
 
         let device = unsafe { instance.create_device(physical_device, &device_create, None)? };
 

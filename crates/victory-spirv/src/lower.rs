@@ -142,13 +142,18 @@ struct LowerCtx {
     ty_bool: u32,
     ty_u32: u32,
     ty_i32: u32,
+    ty_u64: u32,
     ty_f32: u32,
+    ty_ptr_phys_u32: u32,
     ty_ptr_wg_u32: Option<u32>,
     var_lds: Option<u32>,
     c_true: u32,
     c_false: u32,
     c_0: u32,
     c_2: u32,
+    c_0_u64: u32,
+    c_32_u64: u32,
+    c_mask16_u32: u32,
     c_0_f32: u32,
     c_1_f32: u32,
     c_2_f32: u32,
@@ -158,6 +163,7 @@ struct LowerCtx {
     c_scope_sg: u32,
     c_sem_wg: u32,
     u32_consts: HashMap<u32, u32>,
+    u64_consts: HashMap<u64, u32>,
     reg_vars: HashMap<Reg, u32>,
     var_scc: u32,
     var_vcc: u32,
@@ -171,6 +177,68 @@ impl LowerCtx {
         let id = self.b.constant_u32(self.ty_u32, val);
         self.u32_consts.insert(val, id);
         id
+    }
+
+    fn const_u64(&mut self, val: u64) -> u32 {
+        if let Some(&id) = self.u64_consts.get(&val) {
+            return id;
+        }
+        let id = self.b.constant_u64(self.ty_u64, val);
+        self.u64_consts.insert(val, id);
+        id
+    }
+
+    /// Combines two 32-bit register values `(lo, hi)` into a 64-bit GPU VA (`u64`).
+    /// When `mask_vsharp_48` is true, masks `hi` to 16 bits (RDNA2 4-dword V# buffer base).
+    fn combine_u64(&mut self, lo_u32: u32, hi_u32: u32, mask_vsharp_48: bool) -> u32 {
+        let hi_clean = if mask_vsharp_48 {
+            self.b
+                .emit_fn_res(spv::OP_BITWISE_AND, self.ty_u32, &[hi_u32, self.c_mask16_u32])
+        } else {
+            hi_u32
+        };
+        let lo64 = self.b.emit_fn_res(spv::OP_U_CONVERT, self.ty_u64, &[lo_u32]);
+        let hi64 = self.b.emit_fn_res(spv::OP_U_CONVERT, self.ty_u64, &[hi_clean]);
+        let hi_shifted =
+            self.b
+                .emit_fn_res(spv::OP_SHIFT_LEFT_LOGICAL, self.ty_u64, &[hi64, self.c_32_u64]);
+        self.b
+            .emit_fn_res(spv::OP_BITWISE_OR, self.ty_u64, &[lo64, hi_shifted])
+    }
+
+    fn phys_load_dwords(&mut self, base_addr: u32, dst_reg: impl Fn(u32) -> Reg, count: u32) {
+        for i in 0..count {
+            let addr = if i == 0 {
+                base_addr
+            } else {
+                let off = self.const_u64(u64::from(i) * 4);
+                self.b.emit_fn_res(spv::OP_I_ADD, self.ty_u64, &[base_addr, off])
+            };
+            let ptr = self
+                .b
+                .emit_fn_res(spv::OP_CONVERT_U_TO_PTR, self.ty_ptr_phys_u32, &[addr]);
+            let val = self
+                .b
+                .emit_fn_res(spv::OP_LOAD, self.ty_u32, &[ptr, spv::MEM_ACCESS_ALIGNED, 4]);
+            self.store_reg(dst_reg(i), val);
+        }
+    }
+
+    fn phys_store_dwords(&mut self, base_addr: u32, src_reg: impl Fn(u32) -> Reg, count: u32) {
+        for i in 0..count {
+            let addr = if i == 0 {
+                base_addr
+            } else {
+                let off = self.const_u64(u64::from(i) * 4);
+                self.b.emit_fn_res(spv::OP_I_ADD, self.ty_u64, &[base_addr, off])
+            };
+            let ptr = self
+                .b
+                .emit_fn_res(spv::OP_CONVERT_U_TO_PTR, self.ty_ptr_phys_u32, &[addr]);
+            let val = self.load_reg(src_reg(i));
+            self.b
+                .emit_fn(spv::OP_STORE, &[ptr, val, spv::MEM_ACCESS_ALIGNED, 4]);
+        }
     }
 
     fn load_reg(&mut self, reg: Reg) -> u32 {
@@ -244,6 +312,138 @@ impl LowerCtx {
                 spv::OP_CONTROL_BARRIER,
                 &[self.c_scope_wg, self.c_scope_wg, self.c_sem_wg],
             );
+            return Ok(());
+        }
+
+        // Scalar Memory (SMEM): s_load_dword/x2/x4, s_buffer_load_dword/x2/x4
+        if let Fields::Smem {
+            data,
+            base,
+            offset,
+            soffset,
+            ..
+        } = &inst.fields
+        {
+            let count = match name {
+                "s_load_dword" | "s_buffer_load_dword" => 1,
+                "s_load_dwordx2" | "s_buffer_load_dwordx2" => 2,
+                "s_load_dwordx4" | "s_buffer_load_dwordx4" => 4,
+                _ => return Err(SpirvError::UnsupportedInst(name.to_string())),
+            };
+            let is_buf = name.starts_with("s_buffer_");
+            let base_va = match *base {
+                Operand::Scalar { code, .. } => {
+                    let lo = self.load_reg(Reg::S(code));
+                    let hi = self.load_reg(Reg::S(code + 1));
+                    self.combine_u64(lo, hi, is_buf)
+                }
+                _ => self.c_0_u64,
+            };
+            let soff_u32 = self.load_operand(*soffset);
+            let soff_u64 = self.b.emit_fn_res(spv::OP_U_CONVERT, self.ty_u64, &[soff_u32]);
+            let off_u64 = self.const_u64(*offset as i64 as u64);
+            let a1 = self.b.emit_fn_res(spv::OP_I_ADD, self.ty_u64, &[base_va, soff_u64]);
+            let addr = self.b.emit_fn_res(spv::OP_I_ADD, self.ty_u64, &[a1, off_u64]);
+            if let Some(Operand::Scalar { code, .. }) = *data {
+                self.phys_load_dwords(addr, |i| Reg::S(code + i as u8), count);
+            }
+            return Ok(());
+        }
+
+        // Vector Buffer Memory (MUBUF): buffer_load_dword/x2/x4, buffer_store_dword/x2/x4
+        if let Fields::Buffer {
+            data,
+            addr: vaddr,
+            rsrc,
+            soffset,
+            offset,
+            offen,
+            ..
+        } = &inst.fields
+        {
+            let (is_store, count) = match name {
+                "buffer_load_dword" => (false, 1),
+                "buffer_load_dwordx2" => (false, 2),
+                "buffer_load_dwordx4" => (false, 4),
+                "buffer_store_dword" => (true, 1),
+                "buffer_store_dwordx2" => (true, 2),
+                "buffer_store_dwordx4" => (true, 4),
+                _ => return Err(SpirvError::UnsupportedInst(name.to_string())),
+            };
+            let base_va = match *rsrc {
+                Operand::Scalar { code, .. } => {
+                    let lo = self.load_reg(Reg::S(code));
+                    let hi = self.load_reg(Reg::S(code + 1));
+                    self.combine_u64(lo, hi, true)
+                }
+                _ => self.c_0_u64,
+            };
+            let soff_u32 = self.load_operand(*soffset);
+            let soff_u64 = self.b.emit_fn_res(spv::OP_U_CONVERT, self.ty_u64, &[soff_u32]);
+            let off_u64 = self.const_u64(u64::from(*offset));
+            let mut ea = self.b.emit_fn_res(spv::OP_I_ADD, self.ty_u64, &[base_va, soff_u64]);
+            ea = self.b.emit_fn_res(spv::OP_I_ADD, self.ty_u64, &[ea, off_u64]);
+            if *offen {
+                let va_u32 = self.load_operand(*vaddr);
+                let va_u64 = self.b.emit_fn_res(spv::OP_U_CONVERT, self.ty_u64, &[va_u32]);
+                ea = self.b.emit_fn_res(spv::OP_I_ADD, self.ty_u64, &[ea, va_u64]);
+            }
+            if let Some(Operand::Vector { reg, .. }) = *data {
+                if is_store {
+                    self.phys_store_dwords(ea, |i| Reg::V(reg + i as u16), count);
+                } else {
+                    self.phys_load_dwords(ea, |i| Reg::V(reg + i as u16), count);
+                }
+            }
+            return Ok(());
+        }
+
+        // Flat / Global Memory: global_load_dword/x2/x4, global_store_dword/x2/x4
+        if let Fields::Flat {
+            dst,
+            addr: vaddr,
+            data,
+            saddr,
+            offset,
+            ..
+        } = &inst.fields
+        {
+            let (is_store, count) = match name {
+                "global_load_dword" | "flat_load_dword" => (false, 1),
+                "global_load_dwordx2" | "flat_load_dwordx2" => (false, 2),
+                "global_load_dwordx4" | "flat_load_dwordx4" => (false, 4),
+                "global_store_dword" | "flat_store_dword" => (true, 1),
+                "global_store_dwordx2" | "flat_store_dwordx2" => (true, 2),
+                "global_store_dwordx4" | "flat_store_dwordx4" => (true, 4),
+                _ => return Err(SpirvError::UnsupportedInst(name.to_string())),
+            };
+            let base_va = match *saddr {
+                Some(Operand::Scalar { code, .. }) if code < 125 => {
+                    let lo = self.load_reg(Reg::S(code));
+                    let hi = self.load_reg(Reg::S(code + 1));
+                    let s64 = self.combine_u64(lo, hi, false);
+                    let vo32 = vaddr.map(|v| self.load_operand(v)).unwrap_or(self.c_0);
+                    let vo64 = self.b.emit_fn_res(spv::OP_U_CONVERT, self.ty_u64, &[vo32]);
+                    self.b.emit_fn_res(spv::OP_I_ADD, self.ty_u64, &[s64, vo64])
+                }
+                _ => match *vaddr {
+                    Some(Operand::Vector { reg, .. }) => {
+                        let lo = self.load_reg(Reg::V(reg));
+                        let hi = self.load_reg(Reg::V(reg + 1));
+                        self.combine_u64(lo, hi, false)
+                    }
+                    _ => self.c_0_u64,
+                },
+            };
+            let off_u64 = self.const_u64(*offset as i64 as u64);
+            let ea = self.b.emit_fn_res(spv::OP_I_ADD, self.ty_u64, &[base_va, off_u64]);
+            if is_store {
+                if let Some(Operand::Vector { reg, .. }) = *data {
+                    self.phys_store_dwords(ea, |i| Reg::V(reg + i as u16), count);
+                }
+            } else if let Some(Operand::Vector { reg, .. }) = *dst {
+                self.phys_load_dwords(ea, |i| Reg::V(reg + i as u16), count);
+            }
             return Ok(());
         }
 
@@ -732,11 +932,15 @@ pub fn compile_rdna2_compute(
         return Err(SpirvError::InvalidIr("program has no basic blocks"));
     }
 
-    // Collect every register touched by the program (plus v0, v1, v2).
+    // Collect every register touched by the program (plus v0..v2 and s0..s3 ReBAR base pointers).
     let mut regs = BTreeSet::new();
     regs.insert(Reg::V(0));
     regs.insert(Reg::V(1));
     regs.insert(Reg::V(2));
+    regs.insert(Reg::S(0));
+    regs.insert(Reg::S(1));
+    regs.insert(Reg::S(2));
+    regs.insert(Reg::S(3));
     for &(r, _) in &program.inputs {
         if r != Reg::Scc {
             regs.insert(r);
@@ -827,7 +1031,10 @@ pub fn compile_rdna2_compute(
     let c_0 = b.constant_u32(ty_u32, 0);
     let c_1 = b.constant_u32(ty_u32, 1);
     let c_2 = b.constant_u32(ty_u32, 2);
+    let c_0_u64 = b.constant_u64(ty_u64, 0);
     let c_4_u64 = b.constant_u64(ty_u64, 4);
+    let c_32_u64 = b.constant_u64(ty_u64, 32);
+    let c_mask16_u32 = b.constant_u32(ty_u32, 0x0000_FFFF);
     let c_0_f32 = b.constant_f32(ty_f32, 0.0);
     let c_1_f32 = b.constant_f32(ty_f32, 1.0);
     let c_2_f32 = b.constant_f32(ty_f32, 2.0);
@@ -891,12 +1098,26 @@ pub fn compile_rdna2_compute(
     let dst_ptr = b.emit_fn_res(spv::OP_CONVERT_U_TO_PTR, ty_ptr_phys_u32, &[dst_addr]);
     let v0_init = b.emit_fn_res(spv::OP_LOAD, ty_u32, &[src_ptr, spv::MEM_ACCESS_ALIGNED, 4]);
 
+    // Split 64-bit ReBAR base addresses into s0:s1 (src_va) and s2:s3 (dst_va)
+    // so RDNA2 s_load_dword / s_buffer_load_dword / global_load / buffer_load
+    // can address ReBAR VRAM directly via 64-bit PhysicalStorageBuffer pointers!
+    let src_lo = b.emit_fn_res(spv::OP_U_CONVERT, ty_u32, &[src_va]);
+    let src_hi64 = b.emit_fn_res(spv::OP_SHIFT_RIGHT_LOGICAL, ty_u64, &[src_va, c_32_u64]);
+    let src_hi = b.emit_fn_res(spv::OP_U_CONVERT, ty_u32, &[src_hi64]);
+    let dst_lo = b.emit_fn_res(spv::OP_U_CONVERT, ty_u32, &[dst_va]);
+    let dst_hi64 = b.emit_fn_res(spv::OP_SHIFT_RIGHT_LOGICAL, ty_u64, &[dst_va, c_32_u64]);
+    let dst_hi = b.emit_fn_res(spv::OP_U_CONVERT, ty_u32, &[dst_hi64]);
+
     // Initialize registers cleanly.
     for (&r, &var) in &reg_vars {
         let init = match r {
             Reg::V(0) => v0_init,
             Reg::V(1) => gid_x,
             Reg::V(2) => lid_x,
+            Reg::S(0) => src_lo,
+            Reg::S(1) => src_hi,
+            Reg::S(2) => dst_lo,
+            Reg::S(3) => dst_hi,
             _ => c_0,
         };
         b.emit_fn(spv::OP_STORE, &[var, init]);
@@ -908,6 +1129,11 @@ pub fn compile_rdna2_compute(
     u32_consts.insert(0, c_0);
     u32_consts.insert(1, c_1);
     u32_consts.insert(2, c_2);
+    u32_consts.insert(0x0000_FFFF, c_mask16_u32);
+    let mut u64_consts = HashMap::new();
+    u64_consts.insert(0, c_0_u64);
+    u64_consts.insert(4, c_4_u64);
+    u64_consts.insert(32, c_32_u64);
 
     let mut ctx = LowerCtx {
         b,
@@ -915,13 +1141,18 @@ pub fn compile_rdna2_compute(
         ty_bool,
         ty_u32,
         ty_i32,
+        ty_u64,
         ty_f32,
+        ty_ptr_phys_u32,
         ty_ptr_wg_u32,
         var_lds,
         c_true,
         c_false,
         c_0,
         c_2,
+        c_0_u64,
+        c_32_u64,
+        c_mask16_u32,
         c_0_f32,
         c_1_f32,
         c_2_f32,
@@ -931,6 +1162,7 @@ pub fn compile_rdna2_compute(
         c_scope_sg,
         c_sem_wg,
         u32_consts,
+        u64_consts,
         reg_vars,
         var_scc,
         var_vcc,

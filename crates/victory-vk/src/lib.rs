@@ -5,16 +5,29 @@
 //! - Direct ReBAR unified memory with 64-bit `VkDeviceAddress` (zero shadow copies).
 //! - Dedicated Graphics, Async Compute, and DMA/Sparse queues with Timeline Semaphores.
 //! - Persistent `VkCommandBuffer` rings with `Synchronization2` barrier coalescing.
-//! - 64 KB sparse virtual texture pool foundation.
+//! - `VK_EXT_descriptor_buffer` ReBAR descriptor heap (zero D3D12 heap sync).
+//! - `VK_KHR_dynamic_rendering` render targets + 64 KB sparse virtual texture pool.
 
 pub mod cmd;
+pub mod desc;
 pub mod device;
 pub mod pipeline;
 pub mod rebar;
+pub mod render;
 pub mod sparse;
 
 pub use cmd::{BarrierBatch, CommandRing};
+pub use desc::{DescriptorBufferHeap, DescriptorSizes};
 pub use device::{QueueFamilies, VkContext, VkError};
 pub use pipeline::ComputePipeline;
 pub use rebar::{RebarAllocation, RebarArena};
+pub use render::DynamicRenderTarget;
 pub use sparse::SparseTexturePool;
+
+/// Returns `true` when the user opted into the hybrid Vulkan 1.4 backend via
+/// `VICTORY_BACKEND=vk` (or `vulkan`).
+pub fn backend_selected() -> bool {
+    std::env::var("VICTORY_BACKEND")
+        .map(|v| v.eq_ignore_ascii_case("vk") || v.eq_ignore_ascii_case("vulkan"))
+        .unwrap_or(false)
+}
