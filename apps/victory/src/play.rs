@@ -153,6 +153,11 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_WC_PIECES", "2"),
     ("VICTORY_WC_NO_BACK_PC", "1"),
     ("VICTORY_WC_NO_BACK_MIN_BYTES", "1024"),
+    // Submission CPU pipelining (foxhound v0.8.2): prepare next submission while sending,
+    // ask write watch beside the first steps, and offload card-step slots to the sender.
+    ("VICTORY_SUBMIT_SPLIT", "1"),
+    ("VICTORY_ASK_FIRST", "1"),
+    ("VICTORY_OFF_LINE", "1"),
 ];
 
 /// Settings a start keeps from its surroundings; every other

@@ -14251,25 +14251,42 @@ impl Batch {
             largest_first(due, due_bytes);
         }
         FLUSHES[3].fetch_add(self.front_dirty.len() as u64, Ordering::Relaxed);
+        // Partition >= 1 MiB spans out of the outer scoped pass so `Shadow::take_all`'s
+        // own `wide_each_scoped` is not nested (which falls back single-threaded) and can
+        // spread large 4+ MiB copies across all worker threads instead of stalling one core.
+        const LONG_SPAN: usize = 1 << 20;
+        let mut split = 0usize;
+        for i in 0..self.front_dirty.len() {
+            let (_, from, to) = self.front_dirty[i];
+            if to.saturating_sub(from) < LONG_SPAN {
+                self.front_dirty.swap(split, i);
+                split += 1;
+            }
+        }
         // (The textures one to a thread; the copies as `VICTORY_WIDE_CHUNK` says.)
         let chunk = crate::shadow::wide_chunk();
-        let dirty = &self.front_dirty;
+        let (small, large) = self.front_dirty.split_at(split);
         let spans = &self.spans;
-        let span_chunks = dirty.len().div_ceil(chunk);
-        crate::shadow::wide_each_scoped(due.len() + span_chunks, 1, &|lo, hi| {
-            for job in lo..hi {
-                // The textures first: they are the longer pieces (one per claim).
-                let Some(ci) = job.checked_sub(due.len()) else {
-                    refresh_due(&due[job]);
-                    continue;
-                };
-                let start = ci * chunk;
-                let end = (start + chunk).min(dirty.len());
-                for &(idx, from, to) in &dirty[start..end] {
-                    Self::update(&spans[idx].0, from, to);
+        let span_chunks = small.len().div_ceil(chunk);
+        if !due.is_empty() || span_chunks > 0 {
+            crate::shadow::wide_each_scoped(due.len() + span_chunks, 1, &|lo, hi| {
+                for job in lo..hi {
+                    // The textures first: they are the longer pieces (one per claim).
+                    let Some(ci) = job.checked_sub(due.len()) else {
+                        refresh_due(&due[job]);
+                        continue;
+                    };
+                    let start = ci * chunk;
+                    let end = (start + chunk).min(small.len());
+                    for &(idx, from, to) in &small[start..end] {
+                        Self::update(&spans[idx].0, from, to);
+                    }
                 }
-            }
-        });
+            });
+        }
+        for &(idx, from, to) in large {
+            Self::update(&spans[idx].0, from, to);
+        }
         FRONT[2].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if ahead {
             crate::watch::ask_ahead_done();

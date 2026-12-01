@@ -3453,7 +3453,7 @@ pub(crate) fn guard_ahead(ranges: &[(usize, usize)]) {
     {
         // What the kernel answered stands in the journal.
         let j = journal();
-        pieces.retain(|&(first, last)| !j.ahead_contains(first, last));
+        pieces.retain(|&(first, last)| !ahead_contains(&j.ahead, first, last));
     }
     if pieces.len() < 2 {
         return;
@@ -3489,8 +3489,9 @@ pub(crate) fn guard_ahead(ranges: &[(usize, usize)]) {
         for &page in &written {
             j.note(page, WHOLE, now);
         }
-        drop(j);
-        publish(&written);
+    }
+    for &(first, last) in &blocks {
+        publish_range(first, last);
     }
 }
 
