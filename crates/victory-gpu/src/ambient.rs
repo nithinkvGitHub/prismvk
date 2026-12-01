@@ -619,11 +619,12 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = (isnan(found) || isinf(found)) ? 0.0 : max(found, 0.0);
     float3 was = unpack(light[p]);
     was = (isnan(was) || isinf(was)) ? 0.0 : max(was, 0.0);
-    // Magenta/violet garbage the probes' memory held (green far under red and
-    // blue): dropped, as VIctory-Belobug-AMD does (ambient.rs, "Filter magenta
-    // garbage probes"). Seen on an RTX 5080 as a purple-blue glow on a lit
-    // sheet of paper in the prison cell; not an AMD-only fault.
-    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    // Filter magenta/violet, neon-green, and neon-blue garbage probes left in
+    // uninitialized RT probe memory when hardware RT is off.
+    bool bad_probe = (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02)
+        || (was.g > 1.8 * max(was.r, was.b) && was.g > 0.05)
+        || (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02);
+    if (bad_probe) was = 0.0;
     // And the bluer kind of it (blue over 2.5x green and over red): left as
     // a faint violet by the line above. The sky's light keeps green above
     // 0.4x blue, sunsets keep blue low, so neither is touched.

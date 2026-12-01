@@ -42,6 +42,9 @@ pub struct VkRenderSession {
     pub spirv_cache: HashMap<u64, CachedSpirvShader>,
     pub vk_pipes_ok: u64,
     pub vk_pipes_err: u64,
+    pub vk_gfx_pipes_ok: u64,
+    pub vk_gfx_pipes_err: u64,
+    pub rebar_buffers_mapped: u64,
     pub frames_presented: u64,
     pub total_dispatches: u64,
     pub total_mesh_dispatches: u64,
@@ -56,6 +59,9 @@ impl Default for VkRenderSession {
             spirv_cache: HashMap::new(),
             vk_pipes_ok: 0,
             vk_pipes_err: 0,
+            vk_gfx_pipes_ok: 0,
+            vk_gfx_pipes_err: 0,
+            rebar_buffers_mapped: 0,
             frames_presented: 0,
             total_dispatches: 0,
             total_mesh_dispatches: 0,
@@ -99,6 +105,23 @@ pub fn cache_spirv_shader(hash: u64, stage: &'static str, words: Vec<u32>) {
     s.spirv_cache
         .entry(hash)
         .or_insert(CachedSpirvShader { stage, words });
+}
+
+/// Maps an Xbox guest GPU virtual address directly into `VkHost`'s persistently mapped
+/// ReBAR VRAM arena (`PhysicalStorageBuffer64`) when `VICTORY_BACKEND=vk_render` is active.
+pub fn register_guest_buffer(guest_va: u64, size_bytes: u64) {
+    if !is_vk_render_enabled() || guest_va == 0 || size_bytes == 0 || size_bytes > 16 * 1024 * 1024 {
+        return;
+    }
+    if let Some(lock) = crate::vk_bridge::ensure_vk_host() {
+        let mut host = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if host.lookup_guest_buffer(guest_va).is_none()
+            && host.map_guest_buffer(guest_va, size_bytes, 256).is_ok()
+        {
+            let mut s = session().lock().unwrap_or_else(|e| e.into_inner());
+            s.rebar_buffers_mapped += 1;
+        }
+    }
 }
 
 /// Records a `D3D12.X` Compute Dispatch into the fused `VkCommandStream`.
@@ -177,11 +200,14 @@ pub fn on_frame_present(hwnd: isize, width: u32, height: u32) {
             spirv_cached = s.spirv_cache.len(),
             vk_pipes_ok = s.vk_pipes_ok,
             vk_pipes_err = s.vk_pipes_err,
+            vk_gfx_pipes_ok = s.vk_gfx_pipes_ok,
+            vk_gfx_pipes_err = s.vk_gfx_pipes_err,
+            rebar_buffers = s.rebar_buffers_mapped,
             dispatches = s.total_dispatches,
             mesh_dispatches = s.total_mesh_dispatches,
             barriers_coalesced = s.total_barriers_coalesced,
             swapchain = s.swapchain_attached,
-            "vk_render phase 9.1 live Vulkan frame bridge"
+            "vk_render phase 9.2 live Vulkan frame bridge"
         );
     }
     s.stream = VkCommandStream::new();

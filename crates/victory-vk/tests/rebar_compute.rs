@@ -1416,3 +1416,27 @@ fn phase9_vk_host_cache_compute_spirv_and_execute_rebar_on_rtx5070() {
     }
     println!("Phase 9.1 VkHost::cache_compute_spirv + ReBAR Async Compute on RTX 5070: 2048/2048 EXACT PASS!");
 }
+
+#[test]
+fn phase9_2_vk_host_cache_graphics_vs_ps_and_ms_ps_on_rtx5070() {
+    let mut host = VkHost::new(32, 16).expect("VkHost");
+    let vert_spv = emit_fullscreen_vertex_shader();
+    let mesh_spv = emit_fullscreen_mesh_shader_ext();
+    let frag_spv = emit_solid_fragment_shader([0.1, 0.9, 0.3, 1.0]);
+
+    assert!(
+        host.cache_graphics_vs_ps(0x9201, &vert_spv, &frag_spv, vk::Format::R8G8B8A8_UNORM)
+            .expect("VS+PS pipeline")
+    );
+    assert!(
+        !host
+            .cache_graphics_vs_ps(0x9201, &vert_spv, &frag_spv, vk::Format::R8G8B8A8_UNORM)
+            .expect("VS+PS cache hit")
+    );
+    assert!(
+        host.cache_graphics_ms_ps(0x9202, &mesh_spv, &frag_spv, vk::Format::R8G8B8A8_UNORM)
+            .expect("MS+PS pipeline")
+    );
+    assert_eq!(host.compiled_graphics_pipeline_count(), 2);
+    println!("Phase 9.2 VkHost::cache_graphics_vs_ps + cache_graphics_ms_ps on RTX 5070: PASS!");
+}

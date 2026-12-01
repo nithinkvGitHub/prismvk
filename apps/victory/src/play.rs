@@ -136,10 +136,10 @@ const SETTINGS: &[(&str, &str)] = &[
     // Cap per-frame synchronous pipeline wait to 24 ms (was 500 ms) so newly encountered
     // water/splash shaders compile asynchronously instead of stalling to 2-3 FPS.
     ("VICTORY_PIPELINE_WAIT_MS", "24"),
-    // Keep showing the previous same-dimension texture while a replacement uploads
-    // (mode 2 covers format/mip/LOD rewrites too, stopping headlight/taillight corona
-    // and face/room-light neutral flashes).
-    ("VICTORY_KEEP_SHOWN", "2"),
+    // Keep showing the previous same-format texture while a replacement uploads
+    // (mode 1 prevents checked's ~600/sec face/light neutral flashes without mode 2's
+    // cross-format reflection/glass corruption).
+    ("VICTORY_KEEP_SHOWN", "1"),
     // Disable 5s VirtualQuery walk over 103k regions (770-893 ms kernel VAD lock stalls).
     ("VICTORY_PROCESS_MEMORY", "0"),
     ("VICTORY_SAMPLED_MARKS", "1"),

@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 
+use ash::vk;
 use tracing::info;
 use victory_spirv::{
     ComputeKernelConfig, DetilePushArgs, XBOX_64KB_D_32BPP_EQ, compile_rdna2_compute,
@@ -19,6 +20,7 @@ use crate::cmd::{BarrierBatch, CommandRing};
 use crate::desc::DescriptorBufferHeap;
 use crate::device::{VkContext, VkError};
 use crate::pipeline::{ComputePipeline, ComputePushArgs};
+use crate::render::GraphicsPipeline;
 use crate::rebar::{RebarAllocation, RebarArena};
 use crate::sparse::SparseTexturePool;
 use crate::swapchain::VkSwapchain;
@@ -43,6 +45,7 @@ pub struct ComputeDispatchJob {
 /// `detile_64kb_d`, command rings, pools, arenas) MUST be declared before `ctx` so
 /// they are destroyed before `VkContext::drop` destroys `VkDevice` and `VkInstance`.
 pub struct VkHost {
+    graphics_pipelines: HashMap<u64, GraphicsPipeline>,
     compute_pipelines: HashMap<u64, ComputePipeline>,
     guest_buffers: HashMap<u64, RebarAllocation>,
     pub swapchain: Option<VkSwapchain>,
@@ -97,6 +100,7 @@ impl VkHost {
             swapchain: None,
             guest_buffers: HashMap::new(),
             compute_pipelines: HashMap::new(),
+            graphics_pipelines: HashMap::new(),
         })
     }
 
@@ -182,9 +186,48 @@ impl VkHost {
         Ok(true)
     }
 
-    /// Number of native Vulkan `VkPipeline`s compiled and resident on the GPU.
+    /// Number of native Vulkan compute `VkPipeline`s compiled and resident on the GPU.
     pub fn compiled_pipeline_count(&self) -> usize {
         self.compute_pipelines.len()
+    }
+
+    /// Compiles pre-lowered SPIR-V 1.5 Vertex + Fragment shaders into a live RTX 5070
+    /// `VK_KHR_dynamic_rendering` graphics `VkPipeline` cached under `pipeline_hash`.
+    pub fn cache_graphics_vs_ps(
+        &mut self,
+        pipeline_hash: u64,
+        vert_spv: &[u32],
+        frag_spv: &[u32],
+        color_format: vk::Format,
+    ) -> Result<bool, VkError> {
+        if self.graphics_pipelines.contains_key(&pipeline_hash) {
+            return Ok(false);
+        }
+        let pipe = GraphicsPipeline::from_vert_frag(&self.ctx, vert_spv, frag_spv, color_format)?;
+        self.graphics_pipelines.insert(pipeline_hash, pipe);
+        Ok(true)
+    }
+
+    /// Compiles pre-lowered SPIR-V 1.5 Mesh (`SPV_EXT_mesh_shader`) + Fragment shaders into
+    /// a live RTX 5070 `VK_EXT_mesh_shader` + `VK_KHR_dynamic_rendering` `VkPipeline`.
+    pub fn cache_graphics_ms_ps(
+        &mut self,
+        pipeline_hash: u64,
+        mesh_spv: &[u32],
+        frag_spv: &[u32],
+        color_format: vk::Format,
+    ) -> Result<bool, VkError> {
+        if self.graphics_pipelines.contains_key(&pipeline_hash) {
+            return Ok(false);
+        }
+        let pipe = GraphicsPipeline::from_mesh_frag(&self.ctx, mesh_spv, frag_spv, color_format)?;
+        self.graphics_pipelines.insert(pipeline_hash, pipe);
+        Ok(true)
+    }
+
+    /// Number of native Vulkan graphics/mesh `VkPipeline`s compiled and resident on the GPU.
+    pub fn compiled_graphics_pipeline_count(&self) -> usize {
+        self.graphics_pipelines.len()
     }
 
     /// Records and submits a fused batch of compute dispatches in a **single** command
