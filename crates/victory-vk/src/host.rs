@@ -230,6 +230,26 @@ impl VkHost {
         self.graphics_pipelines.len()
     }
 
+    /// Convenience wrapper compiling a Vertex + Fragment pipeline targeting `R8G8B8A8_UNORM`.
+    pub fn cache_graphics_vs_ps_rgba8(
+        &mut self,
+        pipeline_hash: u64,
+        vert_spv: &[u32],
+        frag_spv: &[u32],
+    ) -> Result<bool, VkError> {
+        self.cache_graphics_vs_ps(pipeline_hash, vert_spv, frag_spv, vk::Format::R8G8B8A8_UNORM)
+    }
+
+    /// Convenience wrapper compiling a Mesh (`VK_EXT_mesh_shader`) + Fragment pipeline targeting `R8G8B8A8_UNORM`.
+    pub fn cache_graphics_ms_ps_rgba8(
+        &mut self,
+        pipeline_hash: u64,
+        mesh_spv: &[u32],
+        frag_spv: &[u32],
+    ) -> Result<bool, VkError> {
+        self.cache_graphics_ms_ps(pipeline_hash, mesh_spv, frag_spv, vk::Format::R8G8B8A8_UNORM)
+    }
+
     /// Records and submits a fused batch of compute dispatches in a **single** command
     /// buffer on the dedicated Async Compute queue, with coalesced `Synchronization2` barriers.
     pub fn submit_async_compute_batch(

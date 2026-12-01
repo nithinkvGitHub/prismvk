@@ -40,6 +40,7 @@ pub struct CachedSpirvShader {
 pub struct VkRenderSession {
     pub stream: VkCommandStream,
     pub spirv_cache: HashMap<u64, CachedSpirvShader>,
+    pub sample_ps_spirv: Option<Vec<u32>>,
     pub vk_pipes_ok: u64,
     pub vk_pipes_err: u64,
     pub vk_gfx_pipes_ok: u64,
@@ -57,6 +58,7 @@ impl Default for VkRenderSession {
         Self {
             stream: VkCommandStream::new(),
             spirv_cache: HashMap::new(),
+            sample_ps_spirv: None,
             vk_pipes_ok: 0,
             vk_pipes_err: 0,
             vk_gfx_pipes_ok: 0,
@@ -76,17 +78,26 @@ fn session() -> &'static Mutex<VkRenderSession> {
 }
 
 /// Stores a freshly compiled SPIR-V 1.5 shader module in the live `VkRenderSession` cache
-/// and, for Compute shaders under `VICTORY_BACKEND=vk_render`, compiles a live RTX 5070
-/// `VkPipeline` via `VkHost::cache_compute_spirv` (`vkCreateComputePipelines`).
+/// and compiles live RTX 5070 `VkPipeline`s (`CS`, `VS+PS`, `MS+PS`) under `VICTORY_BACKEND=vk_render`.
 pub fn cache_spirv_shader(hash: u64, stage: &'static str, words: Vec<u32>) {
     if !is_vk_render_enabled() {
         return;
     }
-    let compile_vk = stage == "cs";
-    if compile_vk {
+    if stage == "ps" {
+        let mut s = session().lock().unwrap_or_else(|e| e.into_inner());
+        if s.sample_ps_spirv.is_none() {
+            s.sample_ps_spirv = Some(words.clone());
+        }
+        s.spirv_cache
+            .entry(hash)
+            .or_insert(CachedSpirvShader { stage, words });
+        return;
+    }
+
+    if stage == "cs" {
         if let Some(lock) = crate::vk_bridge::ensure_vk_host() {
             let mut host = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if host.compiled_pipeline_count() < 256 {
+            if host.compiled_pipeline_count() < 1024 {
                 match host.cache_compute_spirv(hash, &words) {
                     Ok(true) => {
                         let mut s = session().lock().unwrap_or_else(|e| e.into_inner());
@@ -100,7 +111,34 @@ pub fn cache_spirv_shader(hash: u64, stage: &'static str, words: Vec<u32>) {
                 }
             }
         }
+    } else if stage == "vs" || stage == "ms" {
+        let ps_opt = {
+            let s = session().lock().unwrap_or_else(|e| e.into_inner());
+            s.sample_ps_spirv.clone()
+        };
+        if let (Some(ps_spv), Some(lock)) = (ps_opt, crate::vk_bridge::ensure_vk_host()) {
+            let mut host = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if host.compiled_graphics_pipeline_count() < 128 {
+                let res = if stage == "ms" {
+                    host.cache_graphics_ms_ps_rgba8(hash, &words, &ps_spv)
+                } else {
+                    host.cache_graphics_vs_ps_rgba8(hash, &words, &ps_spv)
+                };
+                match res {
+                    Ok(true) => {
+                        let mut s = session().lock().unwrap_or_else(|e| e.into_inner());
+                        s.vk_gfx_pipes_ok += 1;
+                    }
+                    Ok(false) => {}
+                    Err(_) => {
+                        let mut s = session().lock().unwrap_or_else(|e| e.into_inner());
+                        s.vk_gfx_pipes_err += 1;
+                    }
+                }
+            }
+        }
     }
+
     let mut s = session().lock().unwrap_or_else(|e| e.into_inner());
     s.spirv_cache
         .entry(hash)
@@ -207,7 +245,7 @@ pub fn on_frame_present(hwnd: isize, width: u32, height: u32) {
             mesh_dispatches = s.total_mesh_dispatches,
             barriers_coalesced = s.total_barriers_coalesced,
             swapchain = s.swapchain_attached,
-            "vk_render phase 9.2 live Vulkan frame bridge"
+            "vk_render phase 9.3 live Vulkan frame bridge"
         );
     }
     s.stream = VkCommandStream::new();

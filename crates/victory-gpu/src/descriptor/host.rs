@@ -501,14 +501,12 @@ fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
     let (from, data) = host.upload_buffer(256)?;
     // SAFETY: the buffer's mapping; plain creation and recording,
     // waited for before what it names goes.
-    // Fill RGBA8 as (0x80, 0x80, 0x80, 0x00): opaque surfaces stay neutral gray while
-    // alpha-tested foliage/tree cards (alpha < 0.5 -> discard) discard cleanly instead
-    // of rendering as solid white/gray cube boxes or casting solid box shadows!
+    // Fill RGBA8 as premultiplied transparent black (0x00, 0x00, 0x00, 0x00):
+    // - Alpha-tested foliage/trees (alpha < 0.5) discard cleanly (no white cube boxes).
+    // - Premultiplied-alpha particles (tyre smoke) and additive glass reflections add 0
+    //   instead of +0.5 white blocks while streaming.
     unsafe {
-        let pixels = std::slice::from_raw_parts_mut(data, 256);
-        for px in pixels.chunks_exact_mut(4) {
-            px.copy_from_slice(&[0x80, 0x80, 0x80, 0x00]);
-        }
+        std::ptr::write_bytes(data, 0x00, 256);
         let mut made: Option<ID3D12Resource> = None;
         device
             .CreateCommittedResource(

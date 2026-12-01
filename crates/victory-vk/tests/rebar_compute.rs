@@ -1440,3 +1440,23 @@ fn phase9_2_vk_host_cache_graphics_vs_ps_and_ms_ps_on_rtx5070() {
     assert_eq!(host.compiled_graphics_pipeline_count(), 2);
     println!("Phase 9.2 VkHost::cache_graphics_vs_ps + cache_graphics_ms_ps on RTX 5070: PASS!");
 }
+
+#[test]
+fn phase9_3_vk_host_unified_compute_mesh_and_detile_on_rtx5070() {
+    let mut host = VkHost::new(32, 16).expect("VkHost");
+    let cs_spv = emit_rebar_fma_benchmark_kernel(64);
+    let ms_spv = emit_fullscreen_mesh_shader_ext();
+    let ps_spv = emit_solid_fragment_shader([0.5, 0.25, 0.75, 1.0]);
+
+    assert!(host.cache_compute_spirv(0x9301, &cs_spv).expect("cs"));
+    assert!(host.cache_graphics_ms_ps_rgba8(0x9302, &ms_spv, &ps_spv).expect("ms+ps"));
+    assert_eq!(host.compiled_pipeline_count(), 1);
+    assert_eq!(host.compiled_graphics_pipeline_count(), 1);
+
+    let mut swiz = vec![0u8; 256 * 256 * 4];
+    let mut lin = vec![0u8; 256 * 256 * 4];
+    swiz[0..4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+    assert!(host.detile_64kb_d_32bpp(&swiz, &mut lin, 256, 256).expect("detile"));
+    assert_eq!(&lin[0..4], &0xDEAD_BEEFu32.to_le_bytes());
+    println!("Phase 9.3 Unified VkHost (Compute + Mesh + 64KB_D Detile) on RTX 5070: PASS!");
+}
