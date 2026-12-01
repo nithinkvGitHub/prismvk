@@ -199,6 +199,8 @@ pub const GLSL_UMAX: u32 = 41;
 pub const GLSL_SMAX: u32 = 42;
 pub const GLSL_FCLAMP: u32 = 43;
 pub const GLSL_FMA: u32 = 50;
+pub const GLSL_PACK_HALF_2X16: u32 = 58;
+pub const GLSL_UNPACK_HALF_2X16: u32 = 62;
 pub const GLSL_FIND_ILSB: u32 = 73;
 pub const GLSL_FIND_UMSB: u32 = 75;
 
