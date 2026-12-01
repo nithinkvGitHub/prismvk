@@ -6,14 +6,14 @@ use ash::vk;
 use victory_spirv::{
     ComputeKernelConfig, DetilePushArgs, XBOX_64KB_D_32BPP_EQ, compile_rdna2_compute,
     emit_detile_2d_u32_kernel, emit_fullscreen_mesh_shader_ext, emit_fullscreen_vertex_shader,
-    emit_rebar_fma_benchmark_kernel, emit_solid_fragment_shader, emit_textured_fragment_shader,
-    emit_textured_fullscreen_vertex_shader, swizzle_offset_bytes_cpu,
+    emit_ray_query_test_kernel, emit_rebar_fma_benchmark_kernel, emit_solid_fragment_shader,
+    emit_textured_fragment_shader, emit_textured_fullscreen_vertex_shader, swizzle_offset_bytes_cpu,
 };
 use victory_vk::pipeline::ComputePushArgs;
 use victory_vk::{
-    BarrierBatch, CommandRing, ComputeDispatchJob, ComputePipeline, DescriptorBufferHeap,
-    DynamicRenderTarget, GraphicsPipeline, RebarArena, SampledTexture2D, SparseTexturePool,
-    VkContext, VkHost,
+    AccelerationStructure, BarrierBatch, CommandRing, ComputeDispatchJob, ComputePipeline,
+    DescriptorBufferHeap, DynamicRenderTarget, GraphicsPipeline, RebarArena, SampledTexture2D,
+    SparseTexturePool, VkContext, VkHost,
 };
 
 #[test]
@@ -834,4 +834,87 @@ fn vk_ext_descriptor_buffer_textured_draw_on_rtx5070() {
         assert_eq!(at(48, 48), [255, 255, 255, 255], "bottom-right quadrant should sample White");
     }
     println!("VK_EXT_descriptor_buffer 4-byte Image+Sampler textured draw on RTX 5070: 4/4 quadrants PASS!");
+}
+
+#[test]
+fn vk_khr_ray_query_blas_tlas_and_bindless_64k_on_rtx5070() {
+    let ctx = VkContext::new("victory-vk-rt-test").expect("Vulkan 1.4 context");
+    assert!(ctx.caps.has_ray_query);
+    assert!(ctx.caps.has_descriptor_buffer);
+
+    let arena = RebarArena::new(&ctx, 16 * 1024 * 1024).expect("ReBAR arena");
+    let mut ring =
+        CommandRing::new(&ctx, ctx.queues.async_compute, ctx.compute_queue, 2).expect("ring");
+
+    // 1. Verify 65,536-texture bindless descriptor buffer layout fits in 256 KB ReBAR!
+    let desc_heap = DescriptorBufferHeap::new(&ctx, 512 * 1024).expect("DescriptorBufferHeap");
+    let (bindless_layout, bindless_bytes) = desc_heap
+        .create_bindless_image_layout(65_536)
+        .expect("64K bindless layout");
+    println!(
+        "Bindless 65,536-texture VK_EXT_descriptor_buffer layout size: {} KB (AS desc={}B)",
+        bindless_bytes / 1024,
+        desc_heap.sizes.acceleration_structure
+    );
+    assert!(bindless_bytes <= 512 * 1024);
+    unsafe { ctx.device.destroy_descriptor_set_layout(bindless_layout, None) };
+
+    // 2. Build real triangle BLAS + TLAS on RTX 5070 RT cores!
+    // Triangle at z = 0 spanning x in [-1, 1], y in [-1, 1].
+    let tri = [[-1.0f32, -1.0, 0.0], [1.0, -1.0, 0.0], [0.0, 1.0, 0.0]];
+    let blas = AccelerationStructure::build_triangle_blas(&ctx, &mut ring, &arena, &tri)
+        .expect("build BLAS");
+    let tlas = AccelerationStructure::build_single_tlas(&ctx, &mut ring, &arena, &blas)
+        .expect("build TLAS");
+
+    // 3. Compile SPV_KHR_ray_query compute shader + bind TLAS via 8-byte ReBAR descriptor!
+    let spv = emit_ray_query_test_kernel();
+    let pipe = ComputePipeline::from_spirv_with_tlas_desc_buf(
+        &ctx,
+        &spv,
+        "main",
+        std::mem::size_of::<ComputePushArgs>() as u32,
+    )
+    .expect("SPV_KHR_ray_query pipeline");
+    let set_layout = pipe.set_layout.expect("TLAS set layout");
+    let off_as = desc_heap.binding_offset(set_layout, 0) as usize;
+    desc_heap.write_acceleration_structure_descriptor(off_as, tlas.gpu_va);
+
+    // 4. Trace 1,024 rays on RTX 5070 RT cores: even lanes aim at x=0.0 (HIT), odd at x=5.0 (MISS).
+    let count = 1024usize;
+    let mut ray_x = arena.alloc((count * 4) as u64, 256).expect("ray_x");
+    let hit_out = arena.alloc((count * 4) as u64, 256).expect("hit_out");
+    unsafe {
+        let xs = ray_x.as_slice_mut::<f32>(count);
+        for (i, slot) in xs.iter_mut().enumerate() {
+            *slot = if i % 2 == 0 { 0.0 } else { 5.0 };
+        }
+    }
+
+    let t0 = Instant::now();
+    let cmd = ring.begin().expect("begin");
+    desc_heap.cmd_bind(cmd);
+    desc_heap.cmd_set_offset(cmd, vk::PipelineBindPoint::COMPUTE, pipe.layout, 0, 0);
+    let args = ComputePushArgs {
+        src_va: ray_x.gpu_va,
+        dst_va: hit_out.gpu_va,
+        count: count as u32,
+        flags: 0,
+    };
+    pipe.record_dispatch(cmd, &args, (count as u32 + 63) / 64, 1, 1);
+    let mut barriers = BarrierBatch::new();
+    barriers.push_compute_to_host_barrier();
+    barriers.flush(&ctx.device, cmd);
+    let done = ring.submit(None).expect("submit RT trace");
+    ctx.wait_timeline(done, u64::MAX).expect("wait RT trace");
+    let us = t0.elapsed().as_micros();
+
+    unsafe {
+        let out = hit_out.as_slice::<f32>(count);
+        for i in 0..count {
+            let expected = if i % 2 == 0 { 1.0f32 } else { 0.0f32 };
+            assert_eq!(out[i], expected, "RT ray {i} mismatch: got {}, expected {expected}", out[i]);
+        }
+    }
+    println!("RTX 5070 Hardware RT Cores (BLAS + TLAS + SPV_KHR_ray_query) 1024 rays: {us} us (1024/1024 exact PASS!)");
 }

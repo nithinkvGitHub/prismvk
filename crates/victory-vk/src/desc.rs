@@ -18,6 +18,7 @@ pub struct DescriptorSizes {
     pub uniform_buffer: usize,
     pub storage_buffer: usize,
     pub sampler: usize,
+    pub acceleration_structure: usize,
     pub alignment: u64,
 }
 
@@ -53,6 +54,7 @@ impl DescriptorBufferHeap {
             uniform_buffer: db_props.uniform_buffer_descriptor_size,
             storage_buffer: db_props.storage_buffer_descriptor_size,
             sampler: db_props.sampler_descriptor_size,
+            acceleration_structure: db_props.acceleration_structure_descriptor_size,
             alignment: db_props.descriptor_buffer_offset_alignment.max(16),
         };
 
@@ -158,6 +160,40 @@ impl DescriptorBufferHeap {
             std::slice::from_raw_parts_mut(self.base_cpu.as_ptr().add(byte_offset), len)
         };
         unsafe { self.ext.get_descriptor(&get_info, dst) };
+    }
+
+    /// Writes an `ACCELERATION_STRUCTURE_KHR` descriptor (`8` bytes on RTX 5070) directly into ReBAR VRAM.
+    pub fn write_acceleration_structure_descriptor(&self, byte_offset: usize, tlas_gpu_va: u64) {
+        let len = self.sizes.acceleration_structure;
+        assert!(byte_offset + len <= self.capacity as usize);
+        let get_info = vk::DescriptorGetInfoEXT::default()
+            .ty(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+            .data(vk::DescriptorDataEXT {
+                acceleration_structure: tlas_gpu_va,
+            });
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(self.base_cpu.as_ptr().add(byte_offset), len)
+        };
+        unsafe { self.ext.get_descriptor(&get_info, dst) };
+    }
+
+    /// Creates a bindless `VK_EXT_descriptor_buffer` layout holding `texture_count`
+    /// (e.g. `65,536`) sampled images in a single ReBAR array (`256 KB` on RTX 5070!).
+    pub fn create_bindless_image_layout(
+        &self,
+        texture_count: u32,
+    ) -> Result<(vk::DescriptorSetLayout, u64), VkError> {
+        let bindings = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+            .descriptor_count(texture_count)
+            .stage_flags(vk::ShaderStageFlags::ALL)];
+        let dsl_info = vk::DescriptorSetLayoutCreateInfo::default()
+            .flags(vk::DescriptorSetLayoutCreateFlags::DESCRIPTOR_BUFFER_EXT)
+            .bindings(&bindings);
+        let layout = unsafe { self.device.create_descriptor_set_layout(&dsl_info, None)? };
+        let size = unsafe { self.ext.get_descriptor_set_layout_size(layout) };
+        Ok((layout, size))
     }
 
     /// Queries the driver's exact byte offset for `binding` within a descriptor-buffer set layout.

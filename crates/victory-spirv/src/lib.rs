@@ -10,6 +10,7 @@
 pub mod detile;
 pub mod graphics;
 pub mod lower;
+pub mod rt;
 pub mod spv;
 
 use thiserror::Error;
@@ -30,4 +31,5 @@ pub use graphics::{
     emit_textured_fragment_shader, emit_textured_fullscreen_vertex_shader,
 };
 pub use lower::{ComputeKernelConfig, compile_rdna2_compute, emit_rebar_fma_benchmark_kernel};
+pub use rt::emit_ray_query_test_kernel;
 pub use spv::ModuleBuilder;

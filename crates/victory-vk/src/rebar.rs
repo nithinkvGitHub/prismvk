@@ -69,15 +69,17 @@ unsafe impl Sync for RebarArena {}
 impl RebarArena {
     /// Allocates a `capacity_bytes` persistently mapped ReBAR buffer in VRAM.
     pub fn new(ctx: &VkContext, capacity_bytes: u64) -> Result<Self, VkError> {
+        let mut usage = vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::UNIFORM_BUFFER
+            | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST
+            | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        if ctx.caps.has_ray_query {
+            usage |= vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
+        }
         let buffer_info = vk::BufferCreateInfo::default()
             .size(capacity_bytes)
-            .usage(
-                vk::BufferUsageFlags::STORAGE_BUFFER
-                    | vk::BufferUsageFlags::UNIFORM_BUFFER
-                    | vk::BufferUsageFlags::TRANSFER_SRC
-                    | vk::BufferUsageFlags::TRANSFER_DST
-                    | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
-            )
+            .usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
 
         let buffer = unsafe { ctx.device.create_buffer(&buffer_info, None)? };

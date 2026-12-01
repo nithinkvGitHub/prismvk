@@ -184,7 +184,12 @@ pub const OP_RETURN: u16 = 253;
 pub const OP_GROUP_NON_UNIFORM_BROADCAST_FIRST: u16 = 338;
 pub const OP_GROUP_NON_UNIFORM_BALLOT: u16 = 339;
 pub const OP_GROUP_NON_UNIFORM_SHUFFLE: u16 = 345;
+pub const OP_TYPE_RAY_QUERY_KHR: u16 = 4472;
+pub const OP_RAY_QUERY_INITIALIZE_KHR: u16 = 4473;
+pub const OP_RAY_QUERY_PROCEED_KHR: u16 = 4477;
+pub const OP_RAY_QUERY_GET_INTERSECTION_TYPE_KHR: u16 = 4479;
 pub const OP_SET_MESH_OUTPUTS_EXT: u16 = 5295;
+pub const OP_TYPE_ACCELERATION_STRUCTURE_KHR: u16 = 5341;
 
 // GLSL.std.450 Extended Instructions
 pub const GLSL_ROUND_EVEN: u32 = 2;
@@ -371,6 +376,22 @@ impl ModuleBuilder {
     pub fn type_sampled_image(&mut self, image_ty: u32) -> u32 {
         let id = self.fresh_id();
         push_inst(&mut self.types_globals, OP_TYPE_SAMPLED_IMAGE, &[id, image_ty]);
+        id
+    }
+
+    pub fn type_acceleration_structure_khr(&mut self) -> u32 {
+        let id = self.fresh_id();
+        push_inst(
+            &mut self.types_globals,
+            OP_TYPE_ACCELERATION_STRUCTURE_KHR,
+            &[id],
+        );
+        id
+    }
+
+    pub fn type_ray_query_khr(&mut self) -> u32 {
+        let id = self.fresh_id();
+        push_inst(&mut self.types_globals, OP_TYPE_RAY_QUERY_KHR, &[id]);
         id
     }
 
