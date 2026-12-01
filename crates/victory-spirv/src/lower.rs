@@ -303,6 +303,15 @@ impl LowerCtx {
             || name.starts_with("s_waitcnt")
             || name == "s_branch"
             || name.starts_with("s_cbranch_")
+            || name.starts_with("s_setreg_")
+            || name == "s_sethalt"
+            || name == "s_sleep"
+            || name == "s_setprio"
+            || name == "s_sendmsg"
+            || name == "s_sendmsghalt"
+            || name == "s_inst_prefetch"
+            || name == "s_clause"
+            || name == "s_code_end"
         {
             return Ok(());
         }
@@ -315,7 +324,7 @@ impl LowerCtx {
             return Ok(());
         }
 
-        // Scalar Memory (SMEM): s_load_dword/x2/x4, s_buffer_load_dword/x2/x4
+        // Scalar Memory (SMEM): s_load_dword/x2/x4/x8/x16, s_buffer_load_dword/x2/x4/x8/x16
         if let Fields::Smem {
             data,
             base,
@@ -328,6 +337,8 @@ impl LowerCtx {
                 "s_load_dword" | "s_buffer_load_dword" => 1,
                 "s_load_dwordx2" | "s_buffer_load_dwordx2" => 2,
                 "s_load_dwordx4" | "s_buffer_load_dwordx4" => 4,
+                "s_load_dwordx8" | "s_buffer_load_dwordx8" => 8,
+                "s_load_dwordx16" | "s_buffer_load_dwordx16" => 16,
                 _ => return Err(SpirvError::UnsupportedInst(name.to_string())),
             };
             let is_buf = name.starts_with("s_buffer_");
@@ -362,12 +373,24 @@ impl LowerCtx {
         } = &inst.fields
         {
             let (is_store, count) = match name {
-                "buffer_load_dword" => (false, 1),
-                "buffer_load_dwordx2" => (false, 2),
-                "buffer_load_dwordx4" => (false, 4),
-                "buffer_store_dword" => (true, 1),
-                "buffer_store_dwordx2" => (true, 2),
-                "buffer_store_dwordx4" => (true, 4),
+                "buffer_load_dword"
+                | "buffer_load_format_x"
+                | "buffer_load_ubyte"
+                | "buffer_load_sbyte"
+                | "buffer_load_ushort"
+                | "buffer_load_sshort"
+                | "tbuffer_load_format_x" => (false, 1),
+                "buffer_load_dwordx2" | "buffer_load_format_xy" | "tbuffer_load_format_xy" => (false, 2),
+                "buffer_load_dwordx3" | "buffer_load_format_xyz" | "tbuffer_load_format_xyz" => (false, 3),
+                "buffer_load_dwordx4" | "buffer_load_format_xyzw" | "tbuffer_load_format_xyzw" => (false, 4),
+                "buffer_store_dword"
+                | "buffer_store_format_x"
+                | "buffer_store_byte"
+                | "buffer_store_short"
+                | "tbuffer_store_format_x" => (true, 1),
+                "buffer_store_dwordx2" | "buffer_store_format_xy" | "tbuffer_store_format_xy" => (true, 2),
+                "buffer_store_dwordx3" | "buffer_store_format_xyz" | "tbuffer_store_format_xyz" => (true, 3),
+                "buffer_store_dwordx4" | "buffer_store_format_xyzw" | "tbuffer_store_format_xyzw" => (true, 4),
                 _ => return Err(SpirvError::UnsupportedInst(name.to_string())),
             };
             let base_va = match *rsrc {
@@ -447,6 +470,15 @@ impl LowerCtx {
             return Ok(());
         }
 
+        // Pixel attribute interpolation (VINTRP: v_interp_p1_f32, v_interp_p2_f32, v_interp_mov_f32)
+        if let Fields::Vintrp { dst, src, .. } = &inst.fields {
+            let val = self.load_operand(*src);
+            if let Operand::Vector { reg, .. } = *dst {
+                self.store_reg(Reg::V(reg), val);
+            }
+            return Ok(());
+        }
+
         // Export (EXP: pos0 / mrt0 / param0..31) — records channel 0 into v0 in compute/test mode.
         if let Fields::Exp { src, .. } = &inst.fields {
             if let Some(ch0) = src[0] {
@@ -497,12 +529,12 @@ impl LowerCtx {
                 .b
                 .emit_fn_res(spv::OP_ACCESS_CHAIN, ty_ptr_wg, &[var_lds, dword_idx]);
             match name {
-                "ds_write_b32" => {
+                "ds_write_b32" | "ds_write2_b32" | "ds_write2st64_b32" => {
                     let val = data.first().copied().map(|d| self.load_operand(d)).unwrap_or(self.c_0);
                     self.b.emit_fn(spv::OP_STORE, &[ptr, val]);
                     return Ok(());
                 }
-                "ds_read_b32" => {
+                "ds_read_b32" | "ds_read2_b32" | "ds_read2st64_b32" => {
                     let val = self.b.emit_fn_res(spv::OP_LOAD, self.ty_u32, &[ptr]);
                     if let Some(Operand::Vector { reg, .. }) = *dst {
                         self.store_reg(Reg::V(reg), val);
@@ -556,10 +588,12 @@ impl LowerCtx {
                 .unwrap_or(ctx.c_0_f32)
         };
 
-        // Comparisons (VOPC -> vcc bool; SOPC -> scc bool)
-        if name.starts_with("v_cmp_") || name.starts_with("s_cmp_") {
+        // Comparisons (VOPC/VOPCX -> vcc bool; SOPC -> scc bool)
+        if name.starts_with("v_cmp_") || name.starts_with("v_cmpx_") || name.starts_with("s_cmp_") {
             let is_scalar = name.starts_with("s_cmp_");
-            let cmp_bool = match name {
+            let norm = name.strip_prefix("v_cmpx_").map(|s| format!("v_cmp_{s}"));
+            let cmp_name = norm.as_deref().unwrap_or(name);
+            let cmp_bool = match cmp_name {
                 "v_cmp_eq_f32" => {
                     let (a, b) = (s_f32(self, 0), s_f32(self, 1));
                     self.b.emit_fn_res(spv::OP_F_ORD_EQUAL, self.ty_bool, &[a, b])
@@ -710,7 +744,7 @@ impl LowerCtx {
                     .emit_fn_res(spv::OP_EXT_INST, self.ty_f32, &[self.glsl, spv::GLSL_FMAX, mn, hi]);
                 self.apply_f32_out_mods(r, omod, clamp)
             }
-            "v_rcp_f32" => {
+            "v_rcp_f32" | "v_rcp_iflag_f32" => {
                 let a = s_f32(self, 0);
                 let r = self.b.emit_fn_res(spv::OP_F_DIV, self.ty_f32, &[self.c_1_f32, a]);
                 self.apply_f32_out_mods(r, omod, clamp)
@@ -954,8 +988,49 @@ impl LowerCtx {
                 let r64 = self.b.emit_fn_res(spv::OP_SHIFT_RIGHT_LOGICAL, self.ty_u64, &[comb, sh64]);
                 self.b.emit_fn_res(spv::OP_U_CONVERT, self.ty_u32, &[r64])
             }
+            "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3" => {
+                let a = s_u32(self, 0);
+                let shift_bits = match name {
+                    "v_cvt_f32_ubyte1" => 8,
+                    "v_cvt_f32_ubyte2" => 16,
+                    "v_cvt_f32_ubyte3" => 24,
+                    _ => 0,
+                };
+                let c_off = self.const_u32(shift_bits);
+                let c_8 = self.const_u32(8);
+                let byte = self
+                    .b
+                    .emit_fn_res(spv::OP_BIT_FIELD_U_EXTRACT, self.ty_u32, &[a, c_off, c_8]);
+                let f = self.b.emit_fn_res(spv::OP_CONVERT_U_TO_F, self.ty_f32, &[byte]);
+                self.apply_f32_out_mods(f, omod, clamp)
+            }
+            "v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32" => {
+                let (mask, acc) = (s_u32(self, 0), s_u32(self, 1));
+                let cnt = self.b.emit_fn_res(spv::OP_BIT_COUNT, self.ty_u32, &[mask]);
+                self.b.emit_fn_res(spv::OP_I_ADD, self.ty_u32, &[cnt, acc])
+            }
+            "s_movk_i32" => {
+                let imm = match &inst.fields {
+                    Fields::Sop { imm: Some(v), .. } => (*v as i16 as i32) as u32,
+                    _ => 0,
+                };
+                self.const_u32(imm)
+            }
+            "s_bfe_u32" => {
+                let (base, off_cnt) = (s_u32(self, 0), s_u32(self, 1));
+                let c31 = self.const_u32(31);
+                let c16 = self.const_u32(16);
+                let c63 = self.const_u32(63);
+                let off = self.b.emit_fn_res(spv::OP_BITWISE_AND, self.ty_u32, &[off_cnt, c31]);
+                let sh = self.b.emit_fn_res(spv::OP_SHIFT_RIGHT_LOGICAL, self.ty_u32, &[off_cnt, c16]);
+                let cnt = self.b.emit_fn_res(spv::OP_BITWISE_AND, self.ty_u32, &[sh, c63]);
+                self.b.emit_fn_res(spv::OP_BIT_FIELD_U_EXTRACT, self.ty_u32, &[base, off, cnt])
+            }
             "s_mov_b64" | "s_and_b64" | "s_or_b64" | "s_xor_b64" | "s_andn2_b64"
-            | "s_and_saveexec_b64" | "s_or_saveexec_b64" | "s_xor_saveexec_b64" => s_u32(self, 0),
+            | "s_and_saveexec_b64" | "s_or_saveexec_b64" | "s_xor_saveexec_b64"
+            | "s_wqm_b64" | "s_wqm_b32" | "s_cselect_b64" | "s_swappc_b64" | "s_getpc_b64" => {
+                s_u32(self, 0)
+            }
             "v_or_b32" | "s_or_b32" => {
                 let (a, b) = (s_u32(self, 0), s_u32(self, 1));
                 self.b.emit_fn_res(spv::OP_BITWISE_OR, self.ty_u32, &[a, b])

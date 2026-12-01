@@ -50,7 +50,7 @@ pub fn ensure_vk_host() -> Option<&'static Mutex<VkHost>> {
             if !victory_vk::backend_selected() {
                 return None;
             }
-            match VkHost::new(256, 64) {
+            match VkHost::new(32, 16) {
                 Ok(host) => Some(Mutex::new(host)),
                 Err(err) => {
                     tracing::warn!(%err, "vk_bridge: VkHost init failed");
