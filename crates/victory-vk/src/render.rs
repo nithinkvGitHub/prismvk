@@ -177,6 +177,7 @@ impl Drop for DynamicRenderTarget {
 pub struct GraphicsPipeline {
     device: ash::Device,
     mesh_ext: Option<ash::ext::mesh_shader::Device>,
+    pub set_layout: Option<vk::DescriptorSetLayout>,
     pub layout: vk::PipelineLayout,
     pub pipeline: vk::Pipeline,
 }
@@ -189,7 +190,34 @@ impl GraphicsPipeline {
         frag_spv: &[u32],
         color_format: vk::Format,
     ) -> Result<Self, VkError> {
-        Self::create_internal(ctx, vert_spv, vk::ShaderStageFlags::VERTEX, frag_spv, color_format, false)
+        Self::create_internal(
+            ctx,
+            vert_spv,
+            vk::ShaderStageFlags::VERTEX,
+            frag_spv,
+            color_format,
+            false,
+            false,
+        )
+    }
+
+    /// Creates a `VK_EXT_descriptor_buffer` textured Vertex + Fragment pipeline
+    /// (`set = 0, binding = 0`: `SAMPLED_IMAGE`, `set = 0, binding = 1`: `SAMPLER`).
+    pub fn from_vert_frag_textured_desc_buf(
+        ctx: &VkContext,
+        vert_spv: &[u32],
+        frag_spv: &[u32],
+        color_format: vk::Format,
+    ) -> Result<Self, VkError> {
+        Self::create_internal(
+            ctx,
+            vert_spv,
+            vk::ShaderStageFlags::VERTEX,
+            frag_spv,
+            color_format,
+            false,
+            true,
+        )
     }
 
     /// Creates a native `VK_EXT_mesh_shader` Mesh + Fragment pipeline targeting `color_format`.
@@ -199,7 +227,15 @@ impl GraphicsPipeline {
         frag_spv: &[u32],
         color_format: vk::Format,
     ) -> Result<Self, VkError> {
-        Self::create_internal(ctx, mesh_spv, vk::ShaderStageFlags::MESH_EXT, frag_spv, color_format, true)
+        Self::create_internal(
+            ctx,
+            mesh_spv,
+            vk::ShaderStageFlags::MESH_EXT,
+            frag_spv,
+            color_format,
+            true,
+            false,
+        )
     }
 
     fn create_internal(
@@ -209,6 +245,7 @@ impl GraphicsPipeline {
         frag_spv: &[u32],
         color_format: vk::Format,
         is_mesh: bool,
+        use_desc_buf: bool,
     ) -> Result<Self, VkError> {
         let geo_mod = unsafe {
             ctx.device
@@ -219,9 +256,33 @@ impl GraphicsPipeline {
                 .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(frag_spv), None)?
         };
 
+        let set_layout = if use_desc_buf {
+            let bindings = [
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(0)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(1)
+                    .descriptor_type(vk::DescriptorType::SAMPLER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            ];
+            let dsl_info = vk::DescriptorSetLayoutCreateInfo::default()
+                .flags(vk::DescriptorSetLayoutCreateFlags::DESCRIPTOR_BUFFER_EXT)
+                .bindings(&bindings);
+            Some(unsafe { ctx.device.create_descriptor_set_layout(&dsl_info, None)? })
+        } else {
+            None
+        };
+
+        let set_layouts: Vec<vk::DescriptorSetLayout> = set_layout.into_iter().collect();
         let layout = unsafe {
-            ctx.device
-                .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default(), None)?
+            ctx.device.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts),
+                None,
+            )?
         };
 
         let entry = c"main";
@@ -260,6 +321,11 @@ impl GraphicsPipeline {
             vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
 
         let mut gp_info = vk::GraphicsPipelineCreateInfo::default()
+            .flags(if use_desc_buf {
+                vk::PipelineCreateFlags::DESCRIPTOR_BUFFER_EXT
+            } else {
+                vk::PipelineCreateFlags::empty()
+            })
             .stages(&stages)
             .viewport_state(&viewport_state)
             .rasterization_state(&raster)
@@ -300,6 +366,7 @@ impl GraphicsPipeline {
         Ok(Self {
             device: ctx.device.clone(),
             mesh_ext,
+            set_layout,
             layout,
             pipeline,
         })
@@ -342,6 +409,9 @@ impl Drop for GraphicsPipeline {
         unsafe {
             self.device.destroy_pipeline(self.pipeline, None);
             self.device.destroy_pipeline_layout(self.layout, None);
+            if let Some(sl) = self.set_layout {
+                self.device.destroy_descriptor_set_layout(sl, None);
+            }
         }
     }
 }

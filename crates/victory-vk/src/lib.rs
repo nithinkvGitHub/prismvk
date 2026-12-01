@@ -17,6 +17,7 @@ pub mod rebar;
 pub mod render;
 pub mod sparse;
 pub mod swapchain;
+pub mod texture;
 
 pub use cmd::{BarrierBatch, CommandRing};
 pub use desc::{DescriptorBufferHeap, DescriptorSizes};
@@ -27,6 +28,7 @@ pub use rebar::{RebarAllocation, RebarArena};
 pub use render::{DynamicRenderTarget, GraphicsPipeline};
 pub use sparse::SparseTexturePool;
 pub use swapchain::VkSwapchain;
+pub use texture::SampledTexture2D;
 
 /// Returns `true` when the user opted into the hybrid Vulkan 1.4 backend via
 /// `VICTORY_BACKEND=vk` (or `vulkan`).

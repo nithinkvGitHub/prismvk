@@ -35,6 +35,7 @@ pub const EXEC_MODE_OUTPUT_TRIANGLES_EXT: u32 = 5298;
 pub const EXEC_MODE_OUTPUT_PRIMITIVES_EXT: u32 = 5270;
 
 // Storage Classes
+pub const STORAGE_UNIFORM_CONSTANT: u32 = 0;
 pub const STORAGE_INPUT: u32 = 1;
 pub const STORAGE_OUTPUT: u32 = 3;
 pub const STORAGE_WORKGROUP: u32 = 4;
@@ -49,6 +50,8 @@ pub const DEC_BUILTIN: u32 = 11;
 pub const DEC_RESTRICT: u32 = 19;
 pub const DEC_NON_WRITABLE: u32 = 24;
 pub const DEC_LOCATION: u32 = 30;
+pub const DEC_BINDING: u32 = 33;
+pub const DEC_DESCRIPTOR_SET: u32 = 34;
 pub const DEC_OFFSET: u32 = 35;
 
 // BuiltIns
@@ -87,6 +90,9 @@ pub const OP_TYPE_BOOL: u16 = 20;
 pub const OP_TYPE_INT: u16 = 21;
 pub const OP_TYPE_FLOAT: u16 = 22;
 pub const OP_TYPE_VECTOR: u16 = 23;
+pub const OP_TYPE_IMAGE: u16 = 25;
+pub const OP_TYPE_SAMPLER: u16 = 26;
+pub const OP_TYPE_SAMPLED_IMAGE: u16 = 27;
 pub const OP_TYPE_ARRAY: u16 = 28;
 pub const OP_TYPE_RUNTIME_ARRAY: u16 = 29;
 pub const OP_TYPE_STRUCT: u16 = 30;
@@ -106,6 +112,7 @@ pub const OP_DECORATE: u16 = 71;
 pub const OP_MEMBER_DECORATE: u16 = 72;
 pub const OP_COMPOSITE_CONSTRUCT: u16 = 80;
 pub const OP_COMPOSITE_EXTRACT: u16 = 81;
+pub const OP_SAMPLED_IMAGE: u16 = 86;
 pub const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
 pub const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
 pub const OP_IMAGE_FETCH: u16 = 95;
@@ -332,6 +339,38 @@ impl ModuleBuilder {
     pub fn type_vector(&mut self, elem_ty: u32, count: u32) -> u32 {
         let id = self.fresh_id();
         push_inst(&mut self.types_globals, OP_TYPE_VECTOR, &[id, elem_ty, count]);
+        id
+    }
+
+    /// `OpTypeImage` (e.g. `dim = 1` for 2D, `depth = 0`, `arrayed = 0`, `ms = 0`, `sampled = 1`, `format = 0 (Unknown)`).
+    pub fn type_image(
+        &mut self,
+        sampled_ty: u32,
+        dim: u32,
+        depth: u32,
+        arrayed: u32,
+        ms: u32,
+        sampled: u32,
+        format: u32,
+    ) -> u32 {
+        let id = self.fresh_id();
+        push_inst(
+            &mut self.types_globals,
+            OP_TYPE_IMAGE,
+            &[id, sampled_ty, dim, depth, arrayed, ms, sampled, format],
+        );
+        id
+    }
+
+    pub fn type_sampler(&mut self) -> u32 {
+        let id = self.fresh_id();
+        push_inst(&mut self.types_globals, OP_TYPE_SAMPLER, &[id]);
+        id
+    }
+
+    pub fn type_sampled_image(&mut self, image_ty: u32) -> u32 {
+        let id = self.fresh_id();
+        push_inst(&mut self.types_globals, OP_TYPE_SAMPLED_IMAGE, &[id, image_ty]);
         id
     }
 

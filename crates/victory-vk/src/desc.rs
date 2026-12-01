@@ -122,6 +122,49 @@ impl DescriptorBufferHeap {
         unsafe { self.ext.get_descriptor(&get_info, dst) };
     }
 
+    /// Writes a `SAMPLED_IMAGE` descriptor (`4` bytes on RTX 5070) directly into ReBAR VRAM.
+    pub fn write_sampled_image_descriptor(
+        &self,
+        byte_offset: usize,
+        view: vk::ImageView,
+        layout: vk::ImageLayout,
+    ) {
+        let len = self.sizes.sampled_image;
+        assert!(byte_offset + len <= self.capacity as usize);
+        let img_info = vk::DescriptorImageInfo::default()
+            .image_view(view)
+            .image_layout(layout);
+        let get_info = vk::DescriptorGetInfoEXT::default()
+            .ty(vk::DescriptorType::SAMPLED_IMAGE)
+            .data(vk::DescriptorDataEXT {
+                p_sampled_image: &img_info,
+            });
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(self.base_cpu.as_ptr().add(byte_offset), len)
+        };
+        unsafe { self.ext.get_descriptor(&get_info, dst) };
+    }
+
+    /// Writes a `SAMPLER` descriptor (`4` bytes on RTX 5070) directly into ReBAR VRAM.
+    pub fn write_sampler_descriptor(&self, byte_offset: usize, sampler: vk::Sampler) {
+        let len = self.sizes.sampler;
+        assert!(byte_offset + len <= self.capacity as usize);
+        let get_info = vk::DescriptorGetInfoEXT::default()
+            .ty(vk::DescriptorType::SAMPLER)
+            .data(vk::DescriptorDataEXT {
+                p_sampler: &sampler,
+            });
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(self.base_cpu.as_ptr().add(byte_offset), len)
+        };
+        unsafe { self.ext.get_descriptor(&get_info, dst) };
+    }
+
+    /// Queries the driver's exact byte offset for `binding` within a descriptor-buffer set layout.
+    pub fn binding_offset(&self, set_layout: vk::DescriptorSetLayout, binding: u32) -> u64 {
+        unsafe { self.ext.get_descriptor_set_layout_binding_offset(set_layout, binding) }
+    }
+
     /// Binds this ReBAR descriptor buffer on `cmd` via `vkCmdBindDescriptorBuffersEXT`.
     pub fn cmd_bind(&self, cmd: vk::CommandBuffer) {
         let binding = [vk::DescriptorBufferBindingInfoEXT::default()
@@ -131,6 +174,29 @@ impl DescriptorBufferHeap {
                     | vk::BufferUsageFlags::SAMPLER_DESCRIPTOR_BUFFER_EXT,
             )];
         unsafe { self.ext.cmd_bind_descriptor_buffers(cmd, &binding) };
+    }
+
+    /// Points descriptor set `first_set` at `byte_offset` inside this ReBAR descriptor buffer.
+    pub fn cmd_set_offset(
+        &self,
+        cmd: vk::CommandBuffer,
+        bind_point: vk::PipelineBindPoint,
+        pipeline_layout: vk::PipelineLayout,
+        first_set: u32,
+        byte_offset: u64,
+    ) {
+        let buf_indices = [0u32];
+        let offsets = [byte_offset];
+        unsafe {
+            self.ext.cmd_set_descriptor_buffer_offsets(
+                cmd,
+                bind_point,
+                pipeline_layout,
+                first_set,
+                &buf_indices,
+                &offsets,
+            );
+        }
     }
 }
 

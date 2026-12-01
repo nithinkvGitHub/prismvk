@@ -6,12 +6,14 @@ use ash::vk;
 use victory_spirv::{
     ComputeKernelConfig, DetilePushArgs, XBOX_64KB_D_32BPP_EQ, compile_rdna2_compute,
     emit_detile_2d_u32_kernel, emit_fullscreen_mesh_shader_ext, emit_fullscreen_vertex_shader,
-    emit_rebar_fma_benchmark_kernel, emit_solid_fragment_shader, swizzle_offset_bytes_cpu,
+    emit_rebar_fma_benchmark_kernel, emit_solid_fragment_shader, emit_textured_fragment_shader,
+    emit_textured_fullscreen_vertex_shader, swizzle_offset_bytes_cpu,
 };
 use victory_vk::pipeline::ComputePushArgs;
 use victory_vk::{
     BarrierBatch, CommandRing, ComputeDispatchJob, ComputePipeline, DescriptorBufferHeap,
-    DynamicRenderTarget, GraphicsPipeline, RebarArena, SparseTexturePool, VkContext, VkHost,
+    DynamicRenderTarget, GraphicsPipeline, RebarArena, SampledTexture2D, SparseTexturePool,
+    VkContext, VkHost,
 };
 
 #[test]
@@ -747,4 +749,89 @@ fn vk_host_fused_two_pass_rdna2_async_compute_on_rtx5070() {
         }
     }
     println!("VkHost fused 2-pass RDNA2 Async Compute batch on RTX 5070: {us} us (4096/4096 bit-exact PASS!)");
+}
+
+#[test]
+fn vk_ext_descriptor_buffer_textured_draw_on_rtx5070() {
+    let ctx = VkContext::new("victory-vk-tex-descbuf-test").expect("Vulkan 1.4 context");
+    assert!(ctx.caps.has_descriptor_buffer);
+
+    let arena = RebarArena::new(&ctx, 4 * 1024 * 1024).expect("ReBAR arena");
+    let mut ring = CommandRing::new(&ctx, ctx.queues.graphics, ctx.graphics_queue, 2).expect("ring");
+
+    // 2x2 RGBA8 checkerboard texture:
+    //   (0,0) = Red   (255, 0, 0, 255)   | (1,0) = Green (0, 255, 0, 255)
+    //   (0,1) = Blue  (0, 0, 255, 255)   | (1,1) = White (255, 255, 255, 255)
+    let tex_bytes: [u8; 16] = [
+        255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+    ];
+    let tex = SampledTexture2D::from_rebar_rgba8(&ctx, &mut ring, &arena, 2, 2, &tex_bytes)
+        .expect("upload 2x2 texture from ReBAR");
+
+    let vert = emit_textured_fullscreen_vertex_shader();
+    let frag = emit_textured_fragment_shader();
+    let pipe = GraphicsPipeline::from_vert_frag_textured_desc_buf(
+        &ctx,
+        &vert,
+        &frag,
+        vk::Format::R8G8B8A8_UNORM,
+    )
+    .expect("textured descriptor-buffer pipeline");
+    let set_layout = pipe.set_layout.expect("descriptor set layout");
+
+    // Write 4-byte image descriptor + 4-byte sampler descriptor straight into ReBAR VRAM!
+    let desc_heap = DescriptorBufferHeap::new(&ctx, 64 * 1024).expect("DescriptorBufferHeap");
+    let off_img = desc_heap.binding_offset(set_layout, 0) as usize;
+    let off_samp = desc_heap.binding_offset(set_layout, 1) as usize;
+    desc_heap.write_sampled_image_descriptor(
+        off_img,
+        tex.view,
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+    );
+    desc_heap.write_sampler_descriptor(off_samp, tex.sampler);
+
+    let rt = DynamicRenderTarget::new(&ctx, 64, 64, vk::Format::R8G8B8A8_UNORM).expect("RT");
+    let readback = arena.alloc(64 * 64 * 4, 256).expect("readback");
+
+    let cmd = ring.begin().expect("begin");
+    rt.cmd_transition(
+        cmd,
+        vk::ImageLayout::UNDEFINED,
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        vk::PipelineStageFlags2::TOP_OF_PIPE,
+        vk::AccessFlags2::NONE,
+        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+    );
+    rt.cmd_begin_clear_rendering(cmd, [0.0, 0.0, 0.0, 1.0]);
+    pipe.cmd_bind_and_set_viewport(cmd, 64, 64);
+    desc_heap.cmd_bind(cmd);
+    desc_heap.cmd_set_offset(cmd, vk::PipelineBindPoint::GRAPHICS, pipe.layout, 0, 0);
+    pipe.cmd_draw(cmd, 3);
+    rt.cmd_end_rendering(cmd);
+    rt.cmd_transition(
+        cmd,
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+        vk::PipelineStageFlags2::TRANSFER,
+        vk::AccessFlags2::TRANSFER_READ,
+    );
+    rt.cmd_copy_to_buffer(cmd, arena.buffer, readback.offset);
+    let done = ring.submit(None).expect("submit");
+    ctx.wait_timeline(done, u64::MAX).expect("wait");
+
+    unsafe {
+        let px = readback.as_slice::<u8>(64 * 64 * 4);
+        let at = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 64 + x) * 4;
+            [px[i], px[i + 1], px[i + 2], px[i + 3]]
+        };
+        assert_eq!(at(8, 8), [255, 0, 0, 255], "top-left quadrant should sample Red");
+        assert_eq!(at(48, 8), [0, 255, 0, 255], "top-right quadrant should sample Green");
+        assert_eq!(at(8, 48), [0, 0, 255, 255], "bottom-left quadrant should sample Blue");
+        assert_eq!(at(48, 48), [255, 255, 255, 255], "bottom-right quadrant should sample White");
+    }
+    println!("VK_EXT_descriptor_buffer 4-byte Image+Sampler textured draw on RTX 5070: 4/4 quadrants PASS!");
 }
