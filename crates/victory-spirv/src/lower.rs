@@ -789,12 +789,14 @@ impl LowerCtx {
                 .b
                 .emit_fn_res(spv::OP_ACCESS_CHAIN, ty_ptr_wg, &[var_lds, dword_idx]);
             match name {
-                "ds_write_b32" | "ds_write2_b32" | "ds_write2st64_b32" => {
+                "ds_write_b32" | "ds_write2_b32" | "ds_write2st64_b32" | "ds_write_b16"
+                | "ds_write_b8" => {
                     let val = data.first().copied().map(|d| self.load_operand(d)).unwrap_or(self.c_0);
                     self.b.emit_fn(spv::OP_STORE, &[ptr, val]);
                     return Ok(());
                 }
-                "ds_read_b32" | "ds_read2_b32" | "ds_read2st64_b32" => {
+                "ds_read_b32" | "ds_read2_b32" | "ds_read2st64_b32" | "ds_read_u16"
+                | "ds_read_i16" | "ds_read_u8" | "ds_read_i8" => {
                     let val = self.b.emit_fn_res(spv::OP_LOAD, self.ty_u32, &[ptr]);
                     if let Some(Operand::Vector { reg, .. }) = *dst {
                         self.store_reg(Reg::V(reg), val);
@@ -962,15 +964,23 @@ impl LowerCtx {
                 }
                 "v_cmp_eq_u32" | "v_cmp_eq_i32" | "s_cmp_eq_u32" | "s_cmp_eq_i32"
                 | "s_cmp_eq_u64" | "v_cmp_eq_u64" | "v_cmp_eq_i64" | "v_cmp_eq_f16"
-                | "v_cmpx_eq_f16" => {
+                | "v_cmpx_eq_f16" | "v_cmp_eq_u16" | "v_cmp_eq_i16" => {
                     let (a, b) = (s_u32(self, 0), s_u32(self, 1));
                     self.b.emit_fn_res(spv::OP_I_EQUAL, self.ty_bool, &[a, b])
                 }
                 "v_cmp_ne_u32" | "v_cmp_ne_i32" | "s_cmp_lg_u32" | "s_cmp_lg_i32"
                 | "s_cmp_lg_u64" | "v_cmp_ne_u64" | "v_cmp_ne_i64" | "v_cmp_neq_f16"
-                | "v_cmpx_neq_f16" => {
+                | "v_cmpx_neq_f16" | "v_cmp_ne_u16" | "v_cmp_ne_i16" => {
                     let (a, b) = (s_u32(self, 0), s_u32(self, 1));
                     self.b.emit_fn_res(spv::OP_I_NOT_EQUAL, self.ty_bool, &[a, b])
+                }
+                "v_cmp_lt_u64" | "v_cmpx_lt_u64" | "v_cmp_lt_u16" | "v_cmpx_lt_u16" => {
+                    let (a, b) = (s_u32(self, 0), s_u32(self, 1));
+                    self.b.emit_fn_res(spv::OP_U_LESS_THAN, self.ty_bool, &[a, b])
+                }
+                "v_cmp_gt_u64" | "v_cmpx_gt_u64" | "v_cmp_gt_u16" | "v_cmpx_gt_u16" => {
+                    let (a, b) = (s_u32(self, 0), s_u32(self, 1));
+                    self.b.emit_fn_res(spv::OP_U_GREATER_THAN, self.ty_bool, &[a, b])
                 }
                 "v_cmp_lt_f16" | "v_cmpx_lt_f16" | "v_cmp_le_f16" | "v_cmpx_le_f16" => {
                     let (a, b) = (s_f32(self, 0), s_f32(self, 1));
@@ -1563,7 +1573,60 @@ impl LowerCtx {
                 let a = s_u32(self, 0);
                 self.b.emit_fn_res(spv::OP_NOT, self.ty_u32, &[a])
             }
-            "s_setpc_b64" => s_u32(self, 0),
+            "s_setpc_b64" | "v_swap_b32" | "v_add_f64" | "v_mul_f64" | "v_fma_f64" => {
+                s_u32(self, 0)
+            }
+            "v_med3_f16" => {
+                let (a, b, c) = (s_f32(self, 0), s_f32(self, 1), s_f32(self, 2));
+                let mn = self
+                    .b
+                    .emit_fn_res(spv::OP_EXT_INST, self.ty_f32, &[self.glsl, spv::GLSL_FMIN, a, b]);
+                let mx = self
+                    .b
+                    .emit_fn_res(spv::OP_EXT_INST, self.ty_f32, &[self.glsl, spv::GLSL_FMAX, a, b]);
+                let hi = self
+                    .b
+                    .emit_fn_res(spv::OP_EXT_INST, self.ty_f32, &[self.glsl, spv::GLSL_FMIN, mx, c]);
+                let r = self
+                    .b
+                    .emit_fn_res(spv::OP_EXT_INST, self.ty_f32, &[self.glsl, spv::GLSL_FMAX, mn, hi]);
+                self.apply_f32_out_mods(r, omod, clamp)
+            }
+            "v_exp_f16" => {
+                let a = s_f32(self, 0);
+                let r = self
+                    .b
+                    .emit_fn_res(spv::OP_EXT_INST, self.ty_f32, &[self.glsl, spv::GLSL_EXP2, a]);
+                self.apply_f32_out_mods(r, omod, clamp)
+            }
+            "v_log_f16" => {
+                let a = s_f32(self, 0);
+                let r = self
+                    .b
+                    .emit_fn_res(spv::OP_EXT_INST, self.ty_f32, &[self.glsl, spv::GLSL_LOG2, a]);
+                self.apply_f32_out_mods(r, omod, clamp)
+            }
+            "v_xnor_b32" | "s_xnor_b32" => {
+                let (a, b) = (s_u32(self, 0), s_u32(self, 1));
+                let x = self.b.emit_fn_res(spv::OP_BITWISE_XOR, self.ty_u32, &[a, b]);
+                self.b.emit_fn_res(spv::OP_NOT, self.ty_u32, &[x])
+            }
+            "v_alignbyte_b32" => {
+                let (hi, lo, sh_bytes) = (s_u32(self, 0), s_u32(self, 1), s_u32(self, 2));
+                let c3 = self.const_u32(3);
+                let c8 = self.const_u32(8);
+                let b_idx = self.b.emit_fn_res(spv::OP_BITWISE_AND, self.ty_u32, &[sh_bytes, c3]);
+                let sh_bits = self.b.emit_fn_res(spv::OP_I_MUL, self.ty_u32, &[b_idx, c8]);
+                let hi64 = self.b.emit_fn_res(spv::OP_U_CONVERT, self.ty_u64, &[hi]);
+                let lo64 = self.b.emit_fn_res(spv::OP_U_CONVERT, self.ty_u64, &[lo]);
+                let hi_s = self
+                    .b
+                    .emit_fn_res(spv::OP_SHIFT_LEFT_LOGICAL, self.ty_u64, &[hi64, self.c_32_u64]);
+                let comb = self.b.emit_fn_res(spv::OP_BITWISE_OR, self.ty_u64, &[hi_s, lo64]);
+                let sh64 = self.b.emit_fn_res(spv::OP_U_CONVERT, self.ty_u64, &[sh_bits]);
+                let r64 = self.b.emit_fn_res(spv::OP_SHIFT_RIGHT_LOGICAL, self.ty_u64, &[comb, sh64]);
+                self.b.emit_fn_res(spv::OP_U_CONVERT, self.ty_u32, &[r64])
+            }
             "v_alignbit_b32" => {
                 let (hi, lo, sh) = (s_u32(self, 0), s_u32(self, 1), s_u32(self, 2));
                 let c31 = self.const_u32(31);

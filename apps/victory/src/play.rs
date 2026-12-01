@@ -127,10 +127,12 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_PIPELINE_BOOK", "1"),
     // Memory stack (skornuta): texture slots left unused are given back, old command allocators
     // are taken anew, small buffers share card memory (off since .8; on again 2026-11-28)
-    // Off: slot_evict yanked live road/tree/object textures every 5-6s when VRAM neared
-    // the texture room line, causing periodic object blinks (TEXTURE_POOL + SMALL_WHEN_FULL
-    // already manage VRAM cleanly without revoking live descriptor slots).
-    ("VICTORY_SLOT_EVICT", "0"),
+    // Emergency-only slot eviction at 94%/89% (paired with TEXTURE_SOFT_MB=4096 so VRAM stays
+    // ~8.5-9.2 GB during roaming/interiors without 5s road/tree blinks, while still preventing
+    // >96% VRAM / 30 GB commit 0x80070057 crashes in dense interiors).
+    ("VICTORY_SLOT_EVICT", "1"),
+    ("VICTORY_SLOT_EVICT_PERCENT", "94"),
+    ("VICTORY_SLOT_EVICT_LOW_PERCENT", "89"),
     // Cap per-frame synchronous pipeline wait to 24 ms (was 500 ms) so newly encountered
     // water/splash shaders compile asynchronously instead of stalling to 2-3 FPS.
     ("VICTORY_PIPELINE_WAIT_MS", "24"),
@@ -148,7 +150,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_WAIT_SHARE", "1"),
     ("VICTORY_QUIET_WAITS", "1"),
     ("VICTORY_COMPILE_MEMORY", "0"),
-    ("VICTORY_TEXTURE_SOFT_MB", "6144"),
+    ("VICTORY_TEXTURE_SOFT_MB", "4096"),
     // Hybrid Vulkan 1.4 + Direct RDNA2->SPIR-V 1.5 engine (vk-hybrid branch default)
     ("VICTORY_BACKEND", "vk"),
     ("VICTORY_VK_DETILE", "1"),

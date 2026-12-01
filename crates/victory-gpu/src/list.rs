@@ -1236,6 +1236,9 @@ fn uav_waits(this: This, list: &crate::host::HostList, host: &mut [Barrier], on_
         return (host.len(), all);
     }
     let (n, all) = fold_uavs(host, wrote, on_buffers);
+    if all {
+        crate::vk_render::record_uav_barrier();
+    }
     let all = all && (n > 0 || !wait_shared(list));
     if all {
         with_state(this, |_, state| state.waited());
@@ -2969,11 +2972,13 @@ mod state {
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         super::count_dispatch();
+        crate::vk_render::record_dispatch(0, [x, y, z]);
         with_state(this, |list, s| s.dispatch(list, x, y, z, 0));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6).
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
         super::count_draw();
+        crate::vk_render::record_dispatch_mesh(0, [x, y, z], 2560, 1440);
         with_state(this, |list, s| s.dispatch_mesh(list, [x, y, z]));
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
