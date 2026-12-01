@@ -180,11 +180,12 @@ pub const OP_GROUP_NON_UNIFORM_SHUFFLE: u16 = 345;
 pub const OP_SET_MESH_OUTPUTS_EXT: u16 = 5295;
 
 // GLSL.std.450 Extended Instructions
+pub const GLSL_ROUND_EVEN: u32 = 2;
+pub const GLSL_TRUNC: u32 = 3;
 pub const GLSL_FABS: u32 = 4;
 pub const GLSL_FLOOR: u32 = 8;
 pub const GLSL_CEIL: u32 = 9;
 pub const GLSL_FRACT: u32 = 10;
-pub const GLSL_TRUNC: u32 = 3;
 pub const GLSL_SIN: u32 = 13;
 pub const GLSL_COS: u32 = 14;
 pub const GLSL_EXP2: u32 = 29;
