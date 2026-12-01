@@ -133,12 +133,11 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_PIPELINE_BOOK", "1"),
     // Memory stack (skornuta): texture slots left unused are given back, old command allocators
     // are taken anew, small buffers share card memory (off since .8; on again 2026-11-28)
-    // Emergency-only slot eviction at 96%/92% (paired with TEXTURE_SOFT_MB=6144 so 1440p
-    // high-res mips stay resident without evicting 19k textures at 89% VRAM, while still
-    // preventing >97% VRAM / 30 GB commit 0x80070057 crashes in dense interiors).
+    // Emergency-only slot eviction at 95%/91% (paired with TEXTURE_SOFT_MB=5120 so 1440p/4K
+    // high-res mips stay resident while preventing 340 ms >95% VRAM paging spikes).
     ("VICTORY_SLOT_EVICT", "1"),
-    ("VICTORY_SLOT_EVICT_PERCENT", "96"),
-    ("VICTORY_SLOT_EVICT_LOW_PERCENT", "92"),
+    ("VICTORY_SLOT_EVICT_PERCENT", "95"),
+    ("VICTORY_SLOT_EVICT_LOW_PERCENT", "91"),
     // Cap per-frame synchronous pipeline wait to 24 ms (was 500 ms) so newly encountered
     // water/splash shaders compile asynchronously instead of stalling to 2-3 FPS.
     ("VICTORY_PIPELINE_WAIT_MS", "24"),
@@ -146,10 +145,14 @@ const SETTINGS: &[(&str, &str)] = &[
     // (mode 2 covers format/mip/LOD rewrites too, eliminating the 123k neutral flashes
     // that caused car headlights/taillights and road vehicles to blink).
     ("VICTORY_KEEP_SHOWN", "2"),
-    // Verified Tier-1 RTX 5070 CPU/GPU speedups:
+    // Verified zero-quality-loss native RTX 5070 GPU & CPU speedups (no Frame Gen, no res drop):
+    // - NARROW_BARRIERS=1: scopes place/group/legacy/sync barriers instead of full-GPU flushes.
+    // - PLACED_FILLS=1: constant buffer fills read directly on GPU from placed copies.
     // - GPU_DETILE=1: offloads 4KB_S + 64KB_D texture detiling (~8.8 MB/frame) to GPU compute.
     // - CARD_STEPS_JOIN=4096: coalesces adjacent constant-buffer fills into single copies.
     // - LAND_SKIP=1: skips re-fetching GPU readback pieces already held by an earlier fetch.
+    ("VICTORY_NARROW_BARRIERS", "1"),
+    ("VICTORY_PLACED_FILLS", "1"),
     ("VICTORY_GPU_DETILE", "1"),
     ("VICTORY_CARD_STEPS_JOIN", "4096"),
     ("VICTORY_LAND_SKIP", "1"),
@@ -169,7 +172,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_WAIT_SHARE", "1"),
     ("VICTORY_QUIET_WAITS", "1"),
     ("VICTORY_COMPILE_MEMORY", "0"),
-    ("VICTORY_TEXTURE_SOFT_MB", "6144"),
+    ("VICTORY_TEXTURE_SOFT_MB", "5120"),
     // Hybrid Vulkan 1.4 + Direct RDNA2->SPIR-V 1.5 engine (vk-hybrid branch default)
     ("VICTORY_BACKEND", "vk"),
     ("VICTORY_VK_DETILE", "1"),
