@@ -129,7 +129,9 @@ const SETTINGS: &[(&str, &str)] = &[
     // Memory stack (skornuta): texture slots left unused are given back, old command allocators
     // are taken anew, small buffers share card memory (off since .8; on again 2026-11-28)
     ("VICTORY_SLOT_EVICT", "1"),
-    ("VICTORY_SAMPLED_MARKS", "1"),
+    // Off: VICTORY_SAMPLED_EVICT=0 never consumes these marks, and leaving SAMPLED_MARKS=1
+    // injects a global InterlockedOr UAV atomic (u251) into every texture fetch in every shader.
+    ("VICTORY_SAMPLED_MARKS", "0"),
     // Off (2026-11-28): textures it let go flickered on foliage in play.
     ("VICTORY_SAMPLED_EVICT", "0"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
@@ -138,7 +140,11 @@ const SETTINGS: &[(&str, &str)] = &[
     // DLAA, every run recorded and checked frame by frame): 15.7 fps without
     // it, 17.4-18.4 with it (stack9), dips 12.7-15.7 instead of 8.8-10.
     ("VICTORY_CARD_ALL", "1"),
-    ("VICTORY_UAV_FOLD", "1"),
+    // Off: folding UAV barriers can drop culling->foliage sync and cause vegetation/bush blinking.
+    ("VICTORY_UAV_FOLD", "0"),
+    // NVIDIA Blackwell/Ada fast-math tier (103 = MAX_MIN | LEGACY | MED3 | TRIG_PLAIN | ZERO_SIGN):
+    // native FMax/FMin/med3/legacy-mul plus 3-op native sin/cos instead of 9-op software emulation.
+    ("VICTORY_HOST_FLOAT", "103"),
     ("VICTORY_WAIT_SHARE", "1"),
     ("VICTORY_QUIET_WAITS", "1"),
     ("VICTORY_COMPILE_MEMORY", "0"),
