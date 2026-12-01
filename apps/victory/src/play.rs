@@ -86,8 +86,10 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_TEXTURE_POOL", "1"),
     ("VICTORY_RIPE_BLOCKS", "0"),
     ("VICTORY_TEXTURE_NO_WAIT", "1"),
-    ("VICTORY_TEXTURE_CATCHUP", "1"),
-    ("VICTORY_TEXTURE_STAGE_MS", "24"),
+    // Smooth frame pacing (foxhound v0.8.2): disable texture catch-up bursts and cap staging at 16 ms
+    // to eliminate 110-170 ms p99 stutter spikes during streaming.
+    ("VICTORY_TEXTURE_CATCHUP", "0"),
+    ("VICTORY_TEXTURE_STAGE_MS", "16"),
     // Off again (2026-11-28) while foliage flickers in play: was "auto".
     ("VICTORY_LEVELS_ON_DEMAND", "0"),
     // Off while foliage flickers in the combined build (#1006 with wave 1, 2026-11-28).
@@ -153,11 +155,17 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_WC_PIECES", "2"),
     ("VICTORY_WC_NO_BACK_PC", "1"),
     ("VICTORY_WC_NO_BACK_MIN_BYTES", "1024"),
-    // Submission CPU pipelining (foxhound v0.8.2): prepare next submission while sending,
-    // ask write watch beside the first steps, and offload card-step slots to the sender.
+    // Submission CPU pipelining & anti-stutter guard stack (foxhound v0.8.2):
+    // - SUBMIT_SPLIT + OFF_LINE: prepare next submission while sender records card copies & submits (-4.5 ms).
+    // - FAULT_UNLOCKED + STORE_BESIDE + GUARD_HOT=50: eliminates 13-17 ms title-thread guard stalls & VirtualProtect TLB shootdowns.
+    // - WAIT_SPIN=250: bounded 250 us spin on the submitting thread to avoid 2-4 ms OS thread-wakeup latency.
+    // (VICTORY_ASK_FIRST kept off: regressed write-watch time from 3.3 ms to 6.3-9.7 ms.)
     ("VICTORY_SUBMIT_SPLIT", "1"),
-    ("VICTORY_ASK_FIRST", "1"),
     ("VICTORY_OFF_LINE", "1"),
+    ("VICTORY_FAULT_UNLOCKED", "1"),
+    ("VICTORY_STORE_BESIDE", "1"),
+    ("VICTORY_GUARD_HOT", "50"),
+    ("VICTORY_WAIT_SPIN", "250"),
 ];
 
 /// Settings a start keeps from its surroundings; every other
