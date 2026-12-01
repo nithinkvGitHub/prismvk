@@ -1632,8 +1632,9 @@ fn say_separation_switches() {
 fn create() -> anyhow::Result<Host> {
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
-        // The debug layer only in builds with diagnostics.
-        let debug = cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_DEBUG");
+        // Allow `VICTORY_D3D12_DEBUG=1` in release builds too (zero overhead
+        // when unset; lets us catch exact invalid command-list calls on demand).
+        let debug = crate::switch::on("VICTORY_D3D12_DEBUG");
         if debug {
             let mut layer: Option<ID3D12Debug> = None;
             match D3D12GetDebugInterface(&mut layer) {

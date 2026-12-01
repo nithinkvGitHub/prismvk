@@ -1585,6 +1585,27 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 });
                 return;
             }
+            // Held-level mismatch guard: if either host copy begins at a later
+            // mip level (`VICTORY_HELD_LEVELS`), D3D12 refuses `CopyResource`
+            // and the host command list fails to close with `0x80070057`.
+            // SAFETY: live textures.
+            let (a, b) = unsafe { (to.GetDesc(), from.GetDesc()) };
+            if (a.Width, a.Height, a.DepthOrArraySize, a.MipLevels, a.Dimension)
+                != (b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Dimension)
+            {
+                tracing::warn!(
+                    ?dst,
+                    ?src,
+                    dst_w = a.Width,
+                    dst_h = a.Height,
+                    dst_mips = a.MipLevels,
+                    src_w = b.Width,
+                    src_h = b.Height,
+                    src_mips = b.MipLevels,
+                    "copy_resource skipped: host texture dimensions/mips differ (held levels)"
+                );
+                return;
+            }
             ensure_state(list, dst, COPY_DEST);
             ensure_state(list, src, COPY_SOURCE);
             #[cfg(feature = "diagnostics")]
@@ -1777,6 +1798,24 @@ extern "system" fn copy_texture_region(
                 ensure_state(list, src.resource, COPY_SOURCE);
             }
             from.resource = texture.as_raw().cast_const().cast();
+            // Remap title subresource index if the source host copy holds a
+            // truncated mip chain (`base > 0`), preventing `0x80070057` at list close.
+            if src.kind != FOOTPRINT
+                && crate::resource::made_copy(src.resource).is_some_and(|c| c.base > 0)
+            {
+                let Some((mapped_tex, host_sub)) =
+                    crate::resource::host_target(src.resource, src.footprint.offset as u32)
+                else {
+                    tracing::warn!(
+                        src = ?src.resource,
+                        sub = src.footprint.offset as u32,
+                        "copy_texture_region skipped: source subresource not held"
+                    );
+                    return;
+                };
+                from.resource = mapped_tex.as_raw().cast_const().cast();
+                from.footprint.offset = u64::from(host_sub);
+            }
         }
         #[cfg(feature = "diagnostics")]
         laps.lap(1);
@@ -1834,6 +1873,24 @@ extern "system" fn copy_texture_region(
         ensure_state(list, dst.resource, COPY_DEST);
         let mut to_location = dst;
         to_location.resource = to.as_raw().cast_const().cast();
+        // Remap title subresource index if the destination host copy holds a
+        // truncated mip chain (`base > 0`), preventing `0x80070057` at list close.
+        if dst.kind != FOOTPRINT
+            && crate::resource::made_copy(dst.resource).is_some_and(|c| c.base > 0)
+        {
+            let Some((mapped_tex, host_sub)) =
+                crate::resource::host_target(dst.resource, dst.footprint.offset as u32)
+            else {
+                tracing::warn!(
+                    dst = ?dst.resource,
+                    sub = dst.footprint.offset as u32,
+                    "copy_texture_region skipped: destination subresource not held"
+                );
+                return;
+            };
+            to_location.resource = mapped_tex.as_raw().cast_const().cast();
+            to_location.footprint.offset = u64::from(host_sub);
+        }
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
         #[cfg(feature = "diagnostics")]
         {
@@ -1954,7 +2011,15 @@ fn read_back(
         return Err("not a texture subresource into a placed footprint");
     }
     let host = crate::host::host().ok_or("no host")?;
-    let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
+    let (texture, src_sub) = if crate::resource::made_copy(src.resource).is_some_and(|c| c.base > 0) {
+        crate::resource::host_target(src.resource, src.footprint.offset as u32)
+            .ok_or("source subresource not held")?
+    } else {
+        (
+            crate::resource::host_resource(src.resource).ok_or("no host texture")?,
+            src.footprint.offset as u32,
+        )
+    };
     // SAFETY: the title supplies either no box or six coordinates in the D3D12 layout.
     let extent = if let Some(&[left, top, front, right, bottom, back]) = unsafe { source_box.as_ref() } {
         if right <= left || bottom <= top || back <= front { return Ok(()); }
@@ -1964,7 +2029,7 @@ fn read_back(
         // the destination footprint. The device also knows the plane's extent.
         let mut layout = windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
         let mut total = 0;
-        let sub = src.footprint.offset as u32;
+        let sub = src_sub;
         // SAFETY: a live source texture and output space for one footprint.
         let desc = unsafe { texture.GetDesc() };
         unsafe { host.device.GetCopyableFootprints(&desc, sub, 1, 0, Some(&mut layout), None, None, Some(&mut total)) };
@@ -1987,6 +2052,7 @@ fn read_back(
     ensure_state(list, src.resource, COPY_SOURCE);
     let mut from = src;
     from.resource = texture.as_raw().cast_const().cast();
+    from.footprint.offset = u64::from(src_sub);
     let mut to = dst;
     to.resource = buffer.resource().as_raw().cast_const().cast();
     to.footprint = footprint;
