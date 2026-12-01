@@ -11,6 +11,7 @@
 pub mod cmd;
 pub mod desc;
 pub mod device;
+pub mod host;
 pub mod pipeline;
 pub mod rebar;
 pub mod render;
@@ -20,6 +21,7 @@ pub mod swapchain;
 pub use cmd::{BarrierBatch, CommandRing};
 pub use desc::{DescriptorBufferHeap, DescriptorSizes};
 pub use device::{QueueFamilies, VkContext, VkError};
+pub use host::{ComputeDispatchJob, VkHost};
 pub use pipeline::ComputePipeline;
 pub use rebar::{RebarAllocation, RebarArena};
 pub use render::{DynamicRenderTarget, GraphicsPipeline};

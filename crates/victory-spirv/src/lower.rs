@@ -447,6 +447,29 @@ impl LowerCtx {
             return Ok(());
         }
 
+        // Export (EXP: pos0 / mrt0 / param0..31) — records channel 0 into v0 in compute/test mode.
+        if let Fields::Exp { src, .. } = &inst.fields {
+            if let Some(ch0) = src[0] {
+                let val = self.load_operand(ch0);
+                self.store_reg(Reg::V(0), val);
+            }
+            return Ok(());
+        }
+
+        // Image sample/load (MIMG) — Phase 3.2 placeholder hook ready for VK_EXT_descriptor_buffer T#/S#.
+        if let Fields::Image { data, dmask, .. } = &inst.fields {
+            if let Operand::Vector { reg, .. } = *data {
+                let mut lane = 0u16;
+                for ch in 0..4u8 {
+                    if (dmask & (1 << ch)) != 0 {
+                        self.store_reg(Reg::V(reg + lane), self.c_0);
+                        lane += 1;
+                    }
+                }
+            }
+            return Ok(());
+        }
+
         // Workgroup Shared Memory (LDS: ds_read_b32 / ds_write_b32)
         if let Fields::Ds {
             dst,

@@ -340,6 +340,21 @@ pub use watch::{
 #[doc(hidden)]
 pub use watch::set_range_lock;
 
+/// Initializes the hybrid Vulkan 1.4 + ReBAR + Async Compute backend (`victory-vk`)
+/// when `VICTORY_BACKEND=vk` is set in the environment.
+pub fn probe_vk_backend() -> Option<victory_vk::VkHost> {
+    if !victory_vk::backend_selected() {
+        return None;
+    }
+    match victory_vk::VkHost::new(256, 64) {
+        Ok(host) => Some(host),
+        Err(err) => {
+            tracing::warn!(%err, "VICTORY_BACKEND=vk requested but Vulkan 1.4 init failed; falling back to D3D12");
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod world_tests {
     #[test]

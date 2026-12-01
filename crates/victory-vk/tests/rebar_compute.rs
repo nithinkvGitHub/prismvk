@@ -10,8 +10,8 @@ use victory_spirv::{
 };
 use victory_vk::pipeline::ComputePushArgs;
 use victory_vk::{
-    BarrierBatch, CommandRing, ComputePipeline, DescriptorBufferHeap, DynamicRenderTarget,
-    GraphicsPipeline, RebarArena, SparseTexturePool, VkContext,
+    BarrierBatch, CommandRing, ComputeDispatchJob, ComputePipeline, DescriptorBufferHeap,
+    DynamicRenderTarget, GraphicsPipeline, RebarArena, SparseTexturePool, VkContext, VkHost,
 };
 
 #[test]
@@ -659,4 +659,92 @@ fn vk_ext_mesh_shader_renders_on_rtx5070() {
         assert_eq!(px[3], 255);
     }
     println!("VK_EXT_mesh_shader (SPV_EXT_mesh_shader) native RTX 5070 meshlet draw PASS!");
+}
+
+#[test]
+fn vk_host_fused_two_pass_rdna2_async_compute_on_rtx5070() {
+    let mut host = VkHost::new(64, 16).expect("VkHost init");
+
+    let count = 4096usize;
+    let bytes = (count * 4) as u64;
+    let va_in = 0x1000_0000u64;
+    let va_mid = 0x2000_0000u64;
+    let va_out = 0x3000_0000u64;
+
+    let mut buf_in = host.map_guest_buffer(va_in, bytes, 256).expect("map in");
+    let _buf_mid = host.map_guest_buffer(va_mid, bytes, 256).expect("map mid");
+    let buf_out = host.map_guest_buffer(va_out, bytes, 256).expect("map out");
+
+    unsafe {
+        let s = buf_in.as_slice_mut::<f32>(count);
+        for (i, v) in s.iter_mut().enumerate() {
+            *v = (i as f32) * 0.25;
+        }
+    }
+
+    // Shader A: v0 = 2.0 * v0 + 1.0
+    let mut code_a = Vec::new();
+    for w in [
+        (0x03u32 << 25) | (0 << 17) | (0 << 9) | 256,
+        (0x03u32 << 25) | (0 << 17) | (0 << 9) | 242,
+        0xbf81_0000u32,
+    ] {
+        code_a.extend_from_slice(&w.to_le_bytes());
+    }
+
+    // Shader B: 4-iteration RDNA2 loop (v0 += 4.0)
+    let mut code_b = Vec::new();
+    for w in [
+        0xbe80_0384u32,
+        (0x03u32 << 25) | (0 << 17) | (0 << 9) | 242,
+        0x8080_8100u32,
+        0xbf01_8000u32,
+        0xbf85_fffcu32,
+        0xbf81_0000u32,
+    ] {
+        code_b.extend_from_slice(&w.to_le_bytes());
+    }
+
+    host.compile_rdna2_compute(0xA001, &code_a, false, 4, ComputeKernelConfig::default())
+        .expect("compile A");
+    host.compile_rdna2_compute(0xB002, &code_b, false, 4, ComputeKernelConfig::default())
+        .expect("compile B");
+
+    let jobs = [
+        ComputeDispatchJob {
+            shader_hash: 0xA001,
+            src_guest_va: va_in,
+            dst_guest_va: va_mid,
+            count: count as u32,
+            group_x: (count as u32 + 63) / 64,
+            group_y: 1,
+            group_z: 1,
+            barrier_after: true,
+        },
+        ComputeDispatchJob {
+            shader_hash: 0xB002,
+            src_guest_va: va_mid,
+            dst_guest_va: va_out,
+            count: count as u32,
+            group_x: (count as u32 + 63) / 64,
+            group_y: 1,
+            group_z: 1,
+            barrier_after: false,
+        },
+    ];
+
+    let t0 = Instant::now();
+    let done = host.submit_async_compute_batch(&jobs, None).expect("submit fused batch");
+    host.wait(done).expect("wait");
+    let us = t0.elapsed().as_micros();
+
+    unsafe {
+        let out = buf_out.as_slice::<f32>(count);
+        for i in 0..count {
+            let x = (i as f32) * 0.25;
+            let expected = (x + x + 1.0) + 4.0;
+            assert_eq!(out[i].to_bits(), expected.to_bits(), "VkHost fused mismatch at {i}");
+        }
+    }
+    println!("VkHost fused 2-pass RDNA2 Async Compute batch on RTX 5070: {us} us (4096/4096 bit-exact PASS!)");
 }

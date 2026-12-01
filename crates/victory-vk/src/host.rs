@@ -1,0 +1,222 @@
+//! `VkHost` — Unified Vulkan 1.4 + ReBAR + Async Compute Runtime Session (`victory-vk::host`).
+//!
+//! Clean-slate replacement for D3D12's monolithic host layer:
+//! - Maps Xbox guest virtual addresses directly into persistently mapped ReBAR VRAM.
+//! - Compiles & caches RDNA2 shaders directly via `victory-spirv` (no DXIL).
+//! - Batches dispatches into a single persistent `CommandRing` with coalesced
+//!   `Synchronization2` barriers on the dedicated Async Compute queue.
+//! - Detiles Xbox `64KB_D` textures asynchronously on the GPU.
+
+use std::collections::HashMap;
+
+use tracing::info;
+use victory_spirv::{
+    ComputeKernelConfig, DetilePushArgs, XBOX_64KB_D_32BPP_EQ, compile_rdna2_compute,
+    emit_detile_2d_u32_kernel,
+};
+
+use crate::cmd::{BarrierBatch, CommandRing};
+use crate::desc::DescriptorBufferHeap;
+use crate::device::{VkContext, VkError};
+use crate::pipeline::{ComputePipeline, ComputePushArgs};
+use crate::rebar::{RebarAllocation, RebarArena};
+use crate::sparse::SparseTexturePool;
+
+/// A single compute dispatch queued into a coalesced `VkHost` submission batch.
+#[derive(Debug, Clone, Copy)]
+pub struct ComputeDispatchJob {
+    pub shader_hash: u64,
+    pub src_guest_va: u64,
+    pub dst_guest_va: u64,
+    pub count: u32,
+    pub group_x: u32,
+    pub group_y: u32,
+    pub group_z: u32,
+    /// Insert a coalesced compute RW barrier after this dispatch before the next job.
+    pub barrier_after: bool,
+}
+
+/// Complete Vulkan 1.4 ReBAR + Async Compute GPU Host session.
+///
+/// Field drop order matters in Rust: all child Vulkan resources (`compute_pipelines`,
+/// `detile_64kb_d`, command rings, pools, arenas) MUST be declared before `ctx` so
+/// they are destroyed before `VkContext::drop` destroys `VkDevice` and `VkInstance`.
+pub struct VkHost {
+    compute_pipelines: HashMap<u64, ComputePipeline>,
+    guest_buffers: HashMap<u64, RebarAllocation>,
+    pub detile_64kb_d: ComputePipeline,
+    pub compute_ring: CommandRing,
+    pub gfx_ring: CommandRing,
+    pub sparse_pool: SparseTexturePool,
+    pub desc_heap: Option<DescriptorBufferHeap>,
+    pub rebar: RebarArena,
+    pub ctx: VkContext,
+}
+
+impl VkHost {
+    /// Initializes the complete Vulkan 1.4 hybrid host (`rebar_mb` MiB ReBAR arena,
+    /// `sparse_mb` MiB 64 KB sparse texture tile pool).
+    pub fn new(rebar_mb: u64, sparse_mb: u64) -> Result<Self, VkError> {
+        let ctx = VkContext::new("victory-vk-host")?;
+        let rebar = RebarArena::new(&ctx, rebar_mb * 1024 * 1024)?;
+        let desc_heap = if ctx.caps.has_descriptor_buffer {
+            Some(DescriptorBufferHeap::new(&ctx, 4 * 1024 * 1024)?)
+        } else {
+            None
+        };
+        let sparse_pool = SparseTexturePool::new(&ctx, sparse_mb)?;
+        let gfx_ring = CommandRing::new(&ctx, ctx.queues.graphics, ctx.graphics_queue, 3)?;
+        let compute_ring = CommandRing::new(&ctx, ctx.queues.async_compute, ctx.compute_queue, 3)?;
+
+        let detile_spv = emit_detile_2d_u32_kernel(&XBOX_64KB_D_32BPP_EQ, 7, 7, 16);
+        let detile_64kb_d = ComputePipeline::from_spirv(
+            &ctx,
+            &detile_spv,
+            "main",
+            std::mem::size_of::<DetilePushArgs>() as u32,
+        )?;
+
+        info!(
+            device = %ctx.caps.device_name,
+            rebar_mb,
+            sparse_mb,
+            desc_buffer = desc_heap.is_some(),
+            "VkHost ready (Vulkan 1.4 ReBAR + Async Compute + GPU Detiler)"
+        );
+
+        Ok(Self {
+            ctx,
+            rebar,
+            desc_heap,
+            sparse_pool,
+            gfx_ring,
+            compute_ring,
+            detile_64kb_d,
+            guest_buffers: HashMap::new(),
+            compute_pipelines: HashMap::new(),
+        })
+    }
+
+    /// Maps an Xbox guest GPU virtual address directly into persistently mapped ReBAR VRAM.
+    pub fn map_guest_buffer(
+        &mut self,
+        guest_va: u64,
+        size_bytes: u64,
+        align: u64,
+    ) -> Result<RebarAllocation, VkError> {
+        let alloc = self.rebar.alloc(size_bytes, align)?;
+        self.guest_buffers.insert(guest_va, alloc);
+        Ok(alloc)
+    }
+
+    pub fn lookup_guest_buffer(&self, guest_va: u64) -> Option<RebarAllocation> {
+        self.guest_buffers.get(&guest_va).copied()
+    }
+
+    /// Compiles raw RDNA2 GFX10 machine code directly to Warp32 SPIR-V 1.5 and caches
+    /// the resulting `VkPipeline` under `shader_hash`.
+    pub fn compile_rdna2_compute(
+        &mut self,
+        shader_hash: u64,
+        rdna2_code: &[u8],
+        wave64: bool,
+        vgprs: u16,
+        cfg: ComputeKernelConfig,
+    ) -> Result<(), VkError> {
+        if self.compute_pipelines.contains_key(&shader_hash) {
+            return Ok(());
+        }
+        let prog = victory_shader::ir::build(rdna2_code, wave64, vgprs)
+            .map_err(|e| VkError::Shader(e.to_string()))?;
+        let spirv =
+            compile_rdna2_compute(&prog, cfg).map_err(|e| VkError::Shader(e.to_string()))?;
+        let pipe = ComputePipeline::from_spirv(
+            &self.ctx,
+            &spirv,
+            "main",
+            std::mem::size_of::<ComputePushArgs>() as u32,
+        )?;
+        self.compute_pipelines.insert(shader_hash, pipe);
+        Ok(())
+    }
+
+    /// Records and submits a fused batch of compute dispatches in a **single** command
+    /// buffer on the dedicated Async Compute queue, with coalesced `Synchronization2` barriers.
+    pub fn submit_async_compute_batch(
+        &mut self,
+        jobs: &[ComputeDispatchJob],
+        wait_timeline: Option<u64>,
+    ) -> Result<u64, VkError> {
+        let cmd = self.compute_ring.begin()?;
+        let mut barriers = BarrierBatch::new();
+
+        for job in jobs {
+            let pipe = self.compute_pipelines.get(&job.shader_hash).ok_or_else(|| {
+                VkError::Shader(format!("shader {:#x} not compiled", job.shader_hash))
+            })?;
+            let src = self
+                .guest_buffers
+                .get(&job.src_guest_va)
+                .ok_or_else(|| VkError::Shader(format!("unmapped src VA {:#x}", job.src_guest_va)))?;
+            let dst = self
+                .guest_buffers
+                .get(&job.dst_guest_va)
+                .ok_or_else(|| VkError::Shader(format!("unmapped dst VA {:#x}", job.dst_guest_va)))?;
+
+            let args = ComputePushArgs {
+                src_va: src.gpu_va,
+                dst_va: dst.gpu_va,
+                count: job.count,
+                flags: 0,
+            };
+            pipe.record_dispatch(cmd, &args, job.group_x, job.group_y, job.group_z);
+
+            if job.barrier_after {
+                barriers.push_compute_rw_barrier();
+                barriers.flush(&self.ctx.device, cmd);
+            }
+        }
+
+        barriers.push_compute_to_host_barrier();
+        barriers.flush(&self.ctx.device, cmd);
+        self.compute_ring.submit(wait_timeline)
+    }
+
+    /// Dispatches the GPU Async-Compute `64KB_D` texture detiler on Queue Family 2.
+    pub fn detile_64kb_d_async(
+        &mut self,
+        src_guest_va: u64,
+        dst_guest_va: u64,
+        width: u32,
+        height: u32,
+    ) -> Result<u64, VkError> {
+        let src = self
+            .guest_buffers
+            .get(&src_guest_va)
+            .ok_or_else(|| VkError::Shader(format!("unmapped src VA {:#x}", src_guest_va)))?;
+        let dst = self
+            .guest_buffers
+            .get(&dst_guest_va)
+            .ok_or_else(|| VkError::Shader(format!("unmapped dst VA {:#x}", dst_guest_va)))?;
+
+        let cmd = self.compute_ring.begin()?;
+        let args = DetilePushArgs {
+            src_va: src.gpu_va,
+            dst_va: dst.gpu_va,
+            width,
+            height,
+            tiles_per_row: (width + 127) / 128,
+            _pad: 0,
+        };
+        self.detile_64kb_d
+            .record_dispatch(cmd, &args, (width + 15) / 16, (height + 15) / 16, 1);
+        let mut barriers = BarrierBatch::new();
+        barriers.push_compute_to_host_barrier();
+        barriers.flush(&self.ctx.device, cmd);
+        self.compute_ring.submit(None)
+    }
+
+    pub fn wait(&self, timeline_val: u64) -> Result<(), VkError> {
+        self.ctx.wait_timeline(timeline_val, u64::MAX)
+    }
+}
