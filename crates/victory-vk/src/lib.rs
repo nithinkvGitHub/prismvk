@@ -19,6 +19,7 @@ pub mod rt;
 pub mod sparse;
 pub mod swapchain;
 pub mod texture;
+pub mod translate;
 
 pub use cmd::{BarrierBatch, CommandRing};
 pub use desc::{DescriptorBufferHeap, DescriptorSizes};
@@ -31,6 +32,7 @@ pub use rt::AccelerationStructure;
 pub use sparse::SparseTexturePool;
 pub use swapchain::VkSwapchain;
 pub use texture::SampledTexture2D;
+pub use translate::{GuestCommand, VkCommandStream};
 
 /// Returns `true` when the user opted into the hybrid Vulkan 1.4 backend via
 /// `VICTORY_BACKEND=vk` (or `vulkan`).

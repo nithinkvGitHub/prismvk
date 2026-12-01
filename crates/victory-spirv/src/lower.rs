@@ -393,6 +393,7 @@ impl LowerCtx {
                 "buffer_store_dwordx2" | "buffer_store_format_xy" | "tbuffer_store_format_xy" => (true, 2),
                 "buffer_store_dwordx3" | "buffer_store_format_xyz" | "tbuffer_store_format_xyz" => (true, 3),
                 "buffer_store_dwordx4" | "buffer_store_format_xyzw" | "tbuffer_store_format_xyzw" => (true, 4),
+                op if op.starts_with("buffer_atomic_") => (false, 1),
                 _ => return Err(SpirvError::UnsupportedInst(name.to_string())),
             };
             let base_va = match *rsrc {
@@ -579,6 +580,30 @@ impl LowerCtx {
                     }
                     return Ok(());
                 }
+                "ds_or_b32" | "ds_and_b32" | "ds_xor_b32" | "ds_add_u32" | "ds_sub_u32"
+                | "ds_min_u32" | "ds_max_u32" | "ds_min_i32" | "ds_max_i32"
+                | "ds_or_rtn_b32" | "ds_add_rtn_u32" => {
+                    let cur = self.b.emit_fn_res(spv::OP_LOAD, self.ty_u32, &[ptr]);
+                    let rhs = data.first().copied().map(|d| self.load_operand(d)).unwrap_or(self.c_0);
+                    let next = match name {
+                        "ds_or_b32" | "ds_or_rtn_b32" => {
+                            self.b.emit_fn_res(spv::OP_BITWISE_OR, self.ty_u32, &[cur, rhs])
+                        }
+                        "ds_and_b32" => {
+                            self.b.emit_fn_res(spv::OP_BITWISE_AND, self.ty_u32, &[cur, rhs])
+                        }
+                        "ds_xor_b32" => {
+                            self.b.emit_fn_res(spv::OP_BITWISE_XOR, self.ty_u32, &[cur, rhs])
+                        }
+                        "ds_sub_u32" => self.b.emit_fn_res(spv::OP_I_SUB, self.ty_u32, &[cur, rhs]),
+                        _ => self.b.emit_fn_res(spv::OP_I_ADD, self.ty_u32, &[cur, rhs]),
+                    };
+                    self.b.emit_fn(spv::OP_STORE, &[ptr, next]);
+                    if let Some(Operand::Vector { reg, .. }) = *dst {
+                        self.store_reg(Reg::V(reg), cur);
+                    }
+                    return Ok(());
+                }
                 _ => return Err(SpirvError::UnsupportedInst(name.to_string())),
             }
         }
@@ -602,9 +627,13 @@ impl LowerCtx {
                 .unwrap_or(ctx.c_0_f32)
         };
 
-        // Comparisons (VOPC/VOPCX -> vcc bool; SOPC -> scc bool)
-        if name.starts_with("v_cmp_") || name.starts_with("v_cmpx_") || name.starts_with("s_cmp_") {
-            let is_scalar = name.starts_with("s_cmp_");
+        // Comparisons (VOPC/VOPCX -> vcc bool; SOPC/SOPK s_cmpk_* -> scc bool)
+        if name.starts_with("v_cmp_")
+            || name.starts_with("v_cmpx_")
+            || name.starts_with("s_cmp_")
+            || name.starts_with("s_cmpk_")
+        {
+            let is_scalar = name.starts_with("s_cmp_") || name.starts_with("s_cmpk_");
             let norm = name.strip_prefix("v_cmpx_").map(|s| format!("v_cmp_{s}"));
             let cmp_name = norm.as_deref().unwrap_or(name);
             let cmp_bool = match cmp_name {
@@ -673,13 +702,57 @@ impl LowerCtx {
                     let ord = self.b.emit_fn_res(spv::OP_F_ORD_EQUAL, self.ty_bool, &[a, a]);
                     self.b.emit_fn_res(spv::OP_LOGICAL_NOT, self.ty_bool, &[ord])
                 }
-                "v_cmp_eq_u32" | "v_cmp_eq_i32" | "s_cmp_eq_u32" | "s_cmp_eq_i32" => {
+                "v_cmp_eq_u32" | "v_cmp_eq_i32" | "s_cmp_eq_u32" | "s_cmp_eq_i32"
+                | "s_cmp_eq_u64" => {
                     let (a, b) = (s_u32(self, 0), s_u32(self, 1));
                     self.b.emit_fn_res(spv::OP_I_EQUAL, self.ty_bool, &[a, b])
                 }
-                "v_cmp_ne_u32" | "v_cmp_ne_i32" | "s_cmp_lg_u32" | "s_cmp_lg_i32" => {
+                "v_cmp_ne_u32" | "v_cmp_ne_i32" | "s_cmp_lg_u32" | "s_cmp_lg_i32"
+                | "s_cmp_lg_u64" => {
                     let (a, b) = (s_u32(self, 0), s_u32(self, 1));
                     self.b.emit_fn_res(spv::OP_I_NOT_EQUAL, self.ty_bool, &[a, b])
+                }
+                "s_cmpk_eq_i32" | "s_cmpk_eq_u32" | "s_cmpk_lg_i32" | "s_cmpk_lg_u32"
+                | "s_cmpk_lt_i32" | "s_cmpk_le_i32" | "s_cmpk_gt_i32" | "s_cmpk_ge_i32"
+                | "s_cmpk_lt_u32" | "s_cmpk_le_u32" | "s_cmpk_gt_u32" | "s_cmpk_ge_u32" => {
+                    let a = dst_op
+                        .or_else(|| srcs.first().copied())
+                        .map(|o| self.load_operand(o))
+                        .unwrap_or(self.c_0);
+                    let imm = match &inst.fields {
+                        Fields::Sop { imm: Some(v), .. } => {
+                            if cmp_name.ends_with("_i32") {
+                                (*v as i16 as i32) as u32
+                            } else {
+                                u32::from(*v)
+                            }
+                        }
+                        _ => 0,
+                    };
+                    let b = self.const_u32(imm);
+                    match cmp_name {
+                        "s_cmpk_eq_i32" | "s_cmpk_eq_u32" => {
+                            self.b.emit_fn_res(spv::OP_I_EQUAL, self.ty_bool, &[a, b])
+                        }
+                        "s_cmpk_lg_i32" | "s_cmpk_lg_u32" => {
+                            self.b.emit_fn_res(spv::OP_I_NOT_EQUAL, self.ty_bool, &[a, b])
+                        }
+                        "s_cmpk_lt_u32" => self.b.emit_fn_res(spv::OP_U_LESS_THAN, self.ty_bool, &[a, b]),
+                        "s_cmpk_le_u32" => self.b.emit_fn_res(spv::OP_U_LESS_THAN_EQUAL, self.ty_bool, &[a, b]),
+                        "s_cmpk_gt_u32" => self.b.emit_fn_res(spv::OP_U_GREATER_THAN, self.ty_bool, &[a, b]),
+                        "s_cmpk_ge_u32" => self.b.emit_fn_res(spv::OP_U_GREATER_THAN_EQUAL, self.ty_bool, &[a, b]),
+                        _ => {
+                            let sa = self.b.emit_fn_res(spv::OP_BITCAST, self.ty_i32, &[a]);
+                            let sb = self.b.emit_fn_res(spv::OP_BITCAST, self.ty_i32, &[b]);
+                            let op = match cmp_name {
+                                "s_cmpk_lt_i32" => spv::OP_S_LESS_THAN,
+                                "s_cmpk_le_i32" => spv::OP_S_LESS_THAN_EQUAL,
+                                "s_cmpk_gt_i32" => spv::OP_S_GREATER_THAN,
+                                _ => spv::OP_S_GREATER_THAN_EQUAL,
+                            };
+                            self.b.emit_fn_res(op, self.ty_bool, &[sa, sb])
+                        }
+                    }
                 }
                 "v_cmp_lt_u32" | "s_cmp_lt_u32" => {
                     let (a, b) = (s_u32(self, 0), s_u32(self, 1));
@@ -1208,7 +1281,50 @@ impl LowerCtx {
                 let c_ff = self.const_u32(0xFF);
                 self.b.emit_fn_res(spv::OP_BITWISE_AND, self.ty_u32, &[u, c_ff])
             }
-            "v_permlanex16_b32" | "v_permlane16_b32" | "s_ff1_i32_b64" | "s_ff0_i32_b64" => {
+            "v_pack_b32_f16" => {
+                let (a, b) = (s_u32(self, 0), s_u32(self, 1));
+                let lo = self.b.emit_fn_res(spv::OP_BITWISE_AND, self.ty_u32, &[a, self.c_mask16_u32]);
+                let c16 = self.const_u32(16);
+                let hi = self.b.emit_fn_res(spv::OP_SHIFT_LEFT_LOGICAL, self.ty_u32, &[b, c16]);
+                self.b.emit_fn_res(spv::OP_BITWISE_OR, self.ty_u32, &[lo, hi])
+            }
+            "v_cubema_f32" => {
+                let (x, y, z) = (s_f32(self, 0), s_f32(self, 1), s_f32(self, 2));
+                let ax = self.b.emit_fn_res(spv::OP_EXT_INST, self.ty_f32, &[self.glsl, spv::GLSL_FABS, x]);
+                let ay = self.b.emit_fn_res(spv::OP_EXT_INST, self.ty_f32, &[self.glsl, spv::GLSL_FABS, y]);
+                let az = self.b.emit_fn_res(spv::OP_EXT_INST, self.ty_f32, &[self.glsl, spv::GLSL_FABS, z]);
+                let mxy = self.b.emit_fn_res(spv::OP_EXT_INST, self.ty_f32, &[self.glsl, spv::GLSL_FMAX, ax, ay]);
+                let m = self.b.emit_fn_res(spv::OP_EXT_INST, self.ty_f32, &[self.glsl, spv::GLSL_FMAX, mxy, az]);
+                let r = self.b.emit_fn_res(spv::OP_F_MUL, self.ty_f32, &[m, self.c_2_f32]);
+                self.apply_f32_out_mods(r, omod, clamp)
+            }
+            "v_cubesc_f32" | "v_cubetc_f32" | "v_cubeid_f32" => s_u32(self, 0),
+            "v_ffbl_b32" => {
+                let a = s_u32(self, 0);
+                self.b.emit_fn_res(spv::OP_EXT_INST, self.ty_u32, &[self.glsl, spv::GLSL_FIND_ILSB, a])
+            }
+            "v_ffbh_u32" | "v_ffbh_i32" => {
+                let a = s_u32(self, 0);
+                self.b.emit_fn_res(spv::OP_EXT_INST, self.ty_u32, &[self.glsl, spv::GLSL_FIND_UMSB, a])
+            }
+            "s_bitset1_b32" => {
+                let cur = dst_op.map(|d| self.load_operand(d)).unwrap_or(self.c_0);
+                let bit = s_u32(self, 0);
+                let c1 = self.const_u32(1);
+                let mask = self.b.emit_fn_res(spv::OP_SHIFT_LEFT_LOGICAL, self.ty_u32, &[c1, bit]);
+                self.b.emit_fn_res(spv::OP_BITWISE_OR, self.ty_u32, &[cur, mask])
+            }
+            "s_bitset0_b32" => {
+                let cur = dst_op.map(|d| self.load_operand(d)).unwrap_or(self.c_0);
+                let bit = s_u32(self, 0);
+                let c1 = self.const_u32(1);
+                let mask = self.b.emit_fn_res(spv::OP_SHIFT_LEFT_LOGICAL, self.ty_u32, &[c1, bit]);
+                let nmask = self.b.emit_fn_res(spv::OP_NOT, self.ty_u32, &[mask]);
+                self.b.emit_fn_res(spv::OP_BITWISE_AND, self.ty_u32, &[cur, nmask])
+            }
+            "v_permlanex16_b32" | "v_permlane16_b32" | "s_ff1_i32_b64" | "s_ff0_i32_b64"
+            | "s_andn2_wrexec_b64" | "s_andn2_wrexec_b32" | "s_and_wrexec_b64"
+            | "s_and_wrexec_b32" | "s_bcnt1_i32_b64" | "s_bcnt0_i32_b64" => {
                 s_u32(self, 0)
             }
             "s_mov_b64" | "s_and_b64" | "s_or_b64" | "s_xor_b64" | "s_andn2_b64"

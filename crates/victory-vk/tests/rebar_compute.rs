@@ -12,8 +12,8 @@ use victory_spirv::{
 use victory_vk::pipeline::ComputePushArgs;
 use victory_vk::{
     AccelerationStructure, BarrierBatch, CommandRing, ComputeDispatchJob, ComputePipeline,
-    DescriptorBufferHeap, DynamicRenderTarget, GraphicsPipeline, RebarArena, SampledTexture2D,
-    SparseTexturePool, VkContext, VkHost,
+    DescriptorBufferHeap, DynamicRenderTarget, GraphicsPipeline, GuestCommand, RebarArena,
+    SampledTexture2D, SparseTexturePool, VkCommandStream, VkContext, VkHost,
 };
 
 #[test]
@@ -917,4 +917,109 @@ fn vk_khr_ray_query_blas_tlas_and_bindless_64k_on_rtx5070() {
         }
     }
     println!("RTX 5070 Hardware RT Cores (BLAS + TLAS + SPV_KHR_ray_query) 1024 rays: {us} us (1024/1024 exact PASS!)");
+}
+
+#[test]
+fn vk_command_stream_fuses_compute_barrier_and_mesh_draw_on_rtx5070() {
+    use std::collections::HashMap;
+
+    let ctx = VkContext::new("victory-vk-translate-test").expect("Vulkan 1.4 context");
+    let arena = RebarArena::new(&ctx, 8 * 1024 * 1024).expect("ReBAR arena");
+    let mut ring = CommandRing::new(&ctx, ctx.queues.graphics, ctx.graphics_queue, 2).expect("ring");
+
+    let count = 1024usize;
+    let mut buf_a = arena.alloc((count * 4) as u64, 256).expect("a");
+    let buf_b = arena.alloc((count * 4) as u64, 256).expect("b");
+    let buf_c = arena.alloc((count * 4) as u64, 256).expect("c");
+    unsafe {
+        let s = buf_a.as_slice_mut::<f32>(count);
+        for (i, v) in s.iter_mut().enumerate() {
+            *v = i as f32;
+        }
+    }
+
+    let mut guest_buffers = HashMap::new();
+    guest_buffers.insert(0x1000, buf_a);
+    guest_buffers.insert(0x2000, buf_b);
+    guest_buffers.insert(0x3000, buf_c);
+
+    let mut compute_pipes = HashMap::new();
+    let fma_spv = emit_rebar_fma_benchmark_kernel(64);
+    compute_pipes.insert(
+        0xC001,
+        ComputePipeline::from_spirv(&ctx, &fma_spv, "main", std::mem::size_of::<ComputePushArgs>() as u32)
+            .expect("compute pipe"),
+    );
+
+    let mut graphics_pipes = HashMap::new();
+    let mesh_spv = emit_fullscreen_mesh_shader_ext();
+    let frag_spv = emit_solid_fragment_shader([0.25, 0.75, 1.0, 1.0]);
+    graphics_pipes.insert(
+        0xD001,
+        GraphicsPipeline::from_mesh_frag(&ctx, &mesh_spv, &frag_spv, vk::Format::R8G8B8A8_UNORM)
+            .expect("mesh pipe"),
+    );
+
+    let mut targets = HashMap::new();
+    targets.insert(
+        0xE001,
+        DynamicRenderTarget::new(&ctx, 64, 64, vk::Format::R8G8B8A8_UNORM).expect("rt"),
+    );
+
+    // Record a D3D12.X-style mixed Compute -> redundant UAV barriers -> Compute -> Mesh Draw stream!
+    let mut stream = VkCommandStream::new();
+    stream.push(GuestCommand::Dispatch {
+        pipeline_hash: 0xC001,
+        src_va: 0x1000,
+        dst_va: 0x2000,
+        count: count as u32,
+        groups: [(count as u32 + 63) / 64, 1, 1],
+    });
+    stream.push(GuestCommand::UavBarrier);
+    stream.push(GuestCommand::UavBarrier); // automatically coalesced!
+    stream.push(GuestCommand::Dispatch {
+        pipeline_hash: 0xC001,
+        src_va: 0x2000,
+        dst_va: 0x3000,
+        count: count as u32,
+        groups: [(count as u32 + 63) / 64, 1, 1],
+    });
+    stream.push(GuestCommand::BeginRenderClear {
+        target_id: 0xE001,
+        clear_rgba: [0.0, 0.0, 0.0, 1.0],
+    });
+    stream.push(GuestCommand::DispatchMesh {
+        pipeline_hash: 0xD001,
+        groups: [1, 1, 1],
+        width: 64,
+        height: 64,
+    });
+    stream.push(GuestCommand::EndRender);
+
+    assert_eq!(stream.stats_barriers_coalesced, 1);
+
+    let done = stream
+        .replay_and_submit(
+            &ctx,
+            &mut ring,
+            arena.buffer,
+            &guest_buffers,
+            &compute_pipes,
+            &graphics_pipes,
+            &targets,
+        )
+        .expect("replay fused stream");
+    ctx.wait_timeline(done, u64::MAX).expect("wait");
+
+    assert_eq!(stream.stats_dispatches, 2);
+    assert_eq!(stream.stats_mesh_dispatches, 1);
+
+    unsafe {
+        let out = buf_c.as_slice::<f32>(count);
+        for i in [0usize, 1, 63, 512, count - 1] {
+            let expected = ((i as f32) * 2.0 + 1.0) * 2.0 + 1.0;
+            assert!((out[i] - expected).abs() < 1e-4, "fused stream mismatch at {i}");
+        }
+    }
+    println!("VkCommandStream fused Compute + Coalesced Barrier + VK_EXT_mesh_shader replay PASS!");
 }
