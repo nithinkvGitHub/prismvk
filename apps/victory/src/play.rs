@@ -110,8 +110,14 @@ const SETTINGS: &[(&str, &str)] = &[
     // Light without the title's ray tracing
     ("VICTORY_AMBIENT", "0.8"),
     ("VICTORY_AMBIENT_AIR", "1"),
-    // (VICTORY_AMBIENT_SPECULAR off: its stand-in reflections took garbage colours, whole
-    // vehicles green or purple, 2026-11-28; F1 REFLECTION ESTIMATE turns it on)
+    // Single-bounce estimate prevents feedback oscillation / blinking inside lit rooms (home).
+    ("VICTORY_AMBIENT_ONCE", "1"),
+    // Scrub acid-green/cyan probe spikes on foliage and edges.
+    ("VICTORY_AMBIENT_CHROMA_SCRUB", "1"),
+    // Smooth chroma-clamped reflection stand-in for CS_RayMiss (eliminates white sky-cube
+    // blocks on glass/windshields outdoors AND indoors where depth isn't bound).
+    ("VICTORY_AMBIENT_SPECULAR", "0.75,0.2"),
+    ("VICTORY_AMBIENT_SPECULAR_BOUND", "1"),
     // Rays miss every node while the structure builder is off (no garbage
     // light from unbuilt structures: purple/magenta plants)
     ("VICTORY_BVH_MISS", "1"),
@@ -127,12 +133,12 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_PIPELINE_BOOK", "1"),
     // Memory stack (skornuta): texture slots left unused are given back, old command allocators
     // are taken anew, small buffers share card memory (off since .8; on again 2026-11-28)
-    // Emergency-only slot eviction at 94%/89% (paired with TEXTURE_SOFT_MB=4096 so VRAM stays
-    // ~8.5-9.2 GB during roaming/interiors without 5s road/tree blinks, while still preventing
-    // >96% VRAM / 30 GB commit 0x80070057 crashes in dense interiors).
+    // Emergency-only slot eviction at 96%/92% (paired with TEXTURE_SOFT_MB=6144 so 1440p
+    // high-res mips stay resident without evicting 19k textures at 89% VRAM, while still
+    // preventing >97% VRAM / 30 GB commit 0x80070057 crashes in dense interiors).
     ("VICTORY_SLOT_EVICT", "1"),
-    ("VICTORY_SLOT_EVICT_PERCENT", "94"),
-    ("VICTORY_SLOT_EVICT_LOW_PERCENT", "89"),
+    ("VICTORY_SLOT_EVICT_PERCENT", "96"),
+    ("VICTORY_SLOT_EVICT_LOW_PERCENT", "92"),
     // Cap per-frame synchronous pipeline wait to 24 ms (was 500 ms) so newly encountered
     // water/splash shaders compile asynchronously instead of stalling to 2-3 FPS.
     ("VICTORY_PIPELINE_WAIT_MS", "24"),
@@ -156,7 +162,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_WAIT_SHARE", "1"),
     ("VICTORY_QUIET_WAITS", "1"),
     ("VICTORY_COMPILE_MEMORY", "0"),
-    ("VICTORY_TEXTURE_SOFT_MB", "4096"),
+    ("VICTORY_TEXTURE_SOFT_MB", "6144"),
     // Hybrid Vulkan 1.4 + Direct RDNA2->SPIR-V 1.5 engine (vk-hybrid branch default)
     ("VICTORY_BACKEND", "vk"),
     ("VICTORY_VK_DETILE", "1"),
@@ -199,6 +205,7 @@ const SETTINGS: &[(&str, &str)] = &[
 const KEPT: &[&str] = &[
     "VICTORY_HOME",
     "VICTORY_ADAPTER",
+    "VICTORY_BACKEND",
     "VICTORY_CONFIG",
     "VICTORY_GAME_DIR",
     "VICTORY_CACHE_DIR",

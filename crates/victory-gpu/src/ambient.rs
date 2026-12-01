@@ -506,8 +506,16 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     found = clamp(found, 0.1 * all, 3.0 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
+    // Clamp extreme neon/single-channel spikes in reflection stand-in so glass
+    // and car paint never pick up neon-green or magenta probe garbage.
+    float f_luma = dot(found, LUMA);
+    found = lerp(float3(f_luma, f_luma, f_luma), found, 0.65);
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
+    bool bad_refl = (was.g < 0.4 * min(was.r, was.b) && max(was.r, was.b) > 0.05)
+        || (was.g > 2.0 * max(was.r, was.b) && was.g > 0.05)
+        || (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.05);
+    if (bad_refl) was = found;
     float has = dot(was, LUMA);
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
@@ -536,8 +544,14 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
     }
     found *= level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
+    float f_luma = dot(found, LUMA);
+    found = lerp(float3(f_luma, f_luma, f_luma), found, 0.65);
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
+    bool bad_refl = (was.g < 0.4 * min(was.r, was.b) && max(was.r, was.b) > 0.05)
+        || (was.g > 2.0 * max(was.r, was.b) && was.g > 0.05)
+        || (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.05);
+    if (bad_refl) was = found;
     float has = dot(was, LUMA);
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
