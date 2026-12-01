@@ -51,6 +51,9 @@ pub struct VkRenderSession {
     pub total_mesh_dispatches: u64,
     pub total_barriers_coalesced: u64,
     pub swapchain_attached: bool,
+    pub swapchain_attempted: bool,
+    pub last_saved_pipes: u64,
+    pub last_save_time: std::time::Instant,
 }
 
 impl Default for VkRenderSession {
@@ -69,6 +72,9 @@ impl Default for VkRenderSession {
             total_mesh_dispatches: 0,
             total_barriers_coalesced: 0,
             swapchain_attached: false,
+            swapchain_attempted: false,
+            last_saved_pipes: 0,
+            last_save_time: std::time::Instant::now(),
         }
     }
 }
@@ -235,8 +241,16 @@ pub fn on_frame_present(hwnd: isize, width: u32, height: u32) {
                 "vk_render phase 9.3 live Vulkan frame bridge"
             );
         }
-        let should_save_cache = s.frames_presented % 240 == 0 && s.vk_pipes_ok > 0;
-        let need_sc = !s.swapchain_attached && hwnd != 0 && width > 0 && height > 0;
+        let should_save_cache = s.vk_pipes_ok > s.last_saved_pipes
+            && s.last_save_time.elapsed().as_secs() >= 15;
+        if should_save_cache {
+            s.last_saved_pipes = s.vk_pipes_ok;
+            s.last_save_time = std::time::Instant::now();
+        }
+        let need_sc = !s.swapchain_attempted && hwnd != 0 && width > 0 && height > 0;
+        if need_sc {
+            s.swapchain_attempted = true;
+        }
         s.stream = VkCommandStream::new();
         (need_sc, should_save_cache)
     };
