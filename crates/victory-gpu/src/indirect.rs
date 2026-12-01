@@ -291,8 +291,8 @@ fn widest(wide_card: bool) -> u32 {
     if forced || (wide_card && on) { 1 << 20 } else { 65_535 }
 }
 
-/// The vendor of `device`'s card (PCI id), if the system tells.
-fn vendor(device: &ID3D12Device) -> Option<u32> {
+/// The PCI vendor of the device's adapter (0x1002 AMD, 0x10DE NVIDIA).
+pub(crate) fn vendor(device: &ID3D12Device) -> Option<u32> {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
     // SAFETY: plain queries.
     unsafe {
