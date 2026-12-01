@@ -130,7 +130,11 @@ const SETTINGS: &[(&str, &str)] = &[
     // On with 30-60s long-idle window (resource.rs): reclaims textures from neighborhoods
     // driven past a minute ago to prevent >100% VRAM WDDM MakeResident freezes (548 ms stalls)
     // and UI black blocks, without evicting active vegetation/bushes.
+    // High/low thresholds raised to 94%/88% (and soft cap 6144 MB) so 12 GB GPUs don't thrash
+    // active tree/bush/shadow textures at 85% VRAM.
     ("VICTORY_SLOT_EVICT", "1"),
+    ("VICTORY_SLOT_EVICT_PERCENT", "94"),
+    ("VICTORY_SLOT_EVICT_LOW_PERCENT", "88"),
     ("VICTORY_SAMPLED_MARKS", "1"),
     // Off (2026-11-28): textures it let go flickered on foliage in play.
     ("VICTORY_SAMPLED_EVICT", "0"),
@@ -145,7 +149,10 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_WAIT_SHARE", "1"),
     ("VICTORY_QUIET_WAITS", "1"),
     ("VICTORY_COMPILE_MEMORY", "0"),
-    ("VICTORY_TEXTURE_SOFT_MB", "3000"),
+    ("VICTORY_TEXTURE_SOFT_MB", "6144"),
+    // Hybrid Vulkan 1.4 + Direct RDNA2->SPIR-V 1.5 engine (vk-hybrid branch default)
+    ("VICTORY_BACKEND", "vk"),
+    ("VICTORY_VK_DETILE", "1"),
     ("VICTORY_LAZY_COMPARE_MB", "64"),
     ("VICTORY_LAZY_NARROW", "1"),
     ("VICTORY_TABLE_SAME", "1"),
