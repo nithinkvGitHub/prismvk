@@ -219,4 +219,56 @@ impl VkHost {
     pub fn wait(&self, timeline_val: u64) -> Result<(), VkError> {
         self.ctx.wait_timeline(timeline_val, u64::MAX)
     }
+
+    /// Detiles an Xbox `64KB_D` 32bpp (`width × height`) texture directly on the RTX 5070
+    /// Async Compute queue using ReBAR VRAM (zero staging heaps).
+    ///
+    /// Returns `Ok(true)` if detiled on the GPU, or `Ok(false)` if the texture exceeds
+    /// the current ReBAR scratch budget (caller falls back to CPU).
+    pub fn detile_64kb_d_32bpp(
+        &mut self,
+        swizzled_src: &[u8],
+        linear_dst: &mut [u8],
+        width: u32,
+        height: u32,
+    ) -> Result<bool, VkError> {
+        let bytes = (width as usize * height as usize * 4) as u64;
+        if swizzled_src.len() as u64 != bytes
+            || linear_dst.len() as u64 != bytes
+            || bytes * 2 + 4096 > self.rebar.capacity
+        {
+            return Ok(false);
+        }
+
+        // Reuse ReBAR scratch arena from offset 0 (synchronized via timeline semaphore below).
+        self.rebar.reset();
+        let mut src = self.rebar.alloc(bytes, 4096)?;
+        let dst = self.rebar.alloc(bytes, 4096)?;
+        unsafe {
+            src.as_slice_mut::<u8>(swizzled_src.len())
+                .copy_from_slice(swizzled_src);
+        }
+
+        let cmd = self.compute_ring.begin()?;
+        let args = DetilePushArgs {
+            src_va: src.gpu_va,
+            dst_va: dst.gpu_va,
+            width,
+            height,
+            tiles_per_row: (width + 127) / 128,
+            _pad: 0,
+        };
+        self.detile_64kb_d
+            .record_dispatch(cmd, &args, (width + 15) / 16, (height + 15) / 16, 1);
+        let mut barriers = BarrierBatch::new();
+        barriers.push_compute_to_host_barrier();
+        barriers.flush(&self.ctx.device, cmd);
+        let done = self.compute_ring.submit(None)?;
+        self.wait(done)?;
+
+        unsafe {
+            linear_dst.copy_from_slice(dst.as_slice::<u8>(linear_dst.len()));
+        }
+        Ok(true)
+    }
 }

@@ -1134,3 +1134,36 @@ fn rdna2_pixel_shader_samples_texture_and_exports_mrt0_on_rtx5070() {
     }
     println!("REAL RDNA2 Pixel Shader (image_sample + v_mul_f32 + exp mrt0) -> RTX 5070: 100% EXACT PASS!");
 }
+
+#[test]
+fn vk_host_detile_64kb_d_32bpp_offload_on_rtx5070() {
+    let mut host = VkHost::new(32, 16).expect("VkHost");
+    let width = 1024u32;
+    let height = 1024u32;
+    let texels = (width * height) as usize;
+    let tiles_per_row = width / 128;
+
+    let mut swizzled = vec![0u32; texels];
+    let samples = [(0u32, 0u32), (17, 43), (127, 127), (512, 257), (1023, 1023)];
+    for &(x, y) in &samples {
+        let off = swizzle_offset_bytes_cpu(x, y, tiles_per_row, 7, 7, 16, &XBOX_64KB_D_32BPP_EQ);
+        swizzled[(off / 4) as usize] = 0x5A00_0000 | (y << 12) | x;
+    }
+
+    let swizzled_bytes =
+        unsafe { std::slice::from_raw_parts(swizzled.as_ptr().cast::<u8>(), texels * 4) };
+    let mut linear = vec![0u32; texels];
+    let linear_bytes =
+        unsafe { std::slice::from_raw_parts_mut(linear.as_mut_ptr().cast::<u8>(), texels * 4) };
+
+    let ok = host
+        .detile_64kb_d_32bpp(swizzled_bytes, linear_bytes, width, height)
+        .expect("VkHost GPU detile");
+    assert!(ok, "expected GPU detile offload to run");
+
+    for &(x, y) in &samples {
+        let expected = 0x5A00_0000 | (y << 12) | x;
+        assert_eq!(linear[(y * width + x) as usize], expected, "mismatch at ({x}, {y})");
+    }
+    println!("VkHost 1024x1024 64KB_D GPU Async-Compute detile offload on RTX 5070: PASS!");
+}

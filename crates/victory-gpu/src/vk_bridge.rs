@@ -14,7 +14,10 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use tracing::info;
-use victory_spirv::{ComputeKernelConfig, SpirvError, compile_rdna2_compute};
+use victory_shader::HwStage;
+use victory_spirv::{
+    ComputeKernelConfig, SpirvError, compile_rdna2_compute, compile_rdna2_fragment,
+};
 use victory_vk::VkHost;
 
 static AUDIT_ENABLED: OnceLock<bool> = OnceLock::new();
@@ -96,7 +99,12 @@ pub fn audit_xbox_shader_container(container_bytes: &[u8]) {
                 continue;
             }
         };
-        match compile_rdna2_compute(&prog, ComputeKernelConfig::default()) {
+        let res = if np.stage == HwStage::Ps {
+            compile_rdna2_fragment(&prog)
+        } else {
+            compile_rdna2_compute(&prog, ComputeKernelConfig::default())
+        };
+        match res {
             Ok(words) => {
                 st.compiled_ok += 1;
                 st.total_spirv_words += words.len();
@@ -142,4 +150,20 @@ pub fn audit_xbox_shader_container(container_bytes: &[u8]) {
             "victory-spirv live audit"
         );
     }
+}
+
+/// Offloads a 32bpp Xbox `64KB_D` texture detile directly to the RTX 5070 Vulkan 1.4
+/// Async Compute queue when `VICTORY_BACKEND=vk` is active.
+pub fn try_gpu_detile_64kb_d_32bpp(
+    swizzled_src: &[u8],
+    linear_dst: &mut [u8],
+    width: u32,
+    height: u32,
+) -> bool {
+    let Some(lock) = ensure_vk_host() else {
+        return false;
+    };
+    let mut host = lock.lock().unwrap_or_else(|e| e.into_inner());
+    host.detile_64kb_d_32bpp(swizzled_src, linear_dst, width, height)
+        .unwrap_or(false)
 }
