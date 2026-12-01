@@ -30,6 +30,9 @@ pub use graphics::{
     emit_fullscreen_mesh_shader_ext, emit_fullscreen_vertex_shader, emit_solid_fragment_shader,
     emit_textured_fragment_shader, emit_textured_fullscreen_vertex_shader,
 };
-pub use lower::{ComputeKernelConfig, compile_rdna2_compute, emit_rebar_fma_benchmark_kernel};
+pub use lower::{
+    ComputeKernelConfig, compile_rdna2_compute, compile_rdna2_fragment,
+    emit_rebar_fma_benchmark_kernel,
+};
 pub use rt::emit_ray_query_test_kernel;
 pub use spv::ModuleBuilder;

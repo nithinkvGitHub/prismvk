@@ -5,9 +5,10 @@ use std::time::Instant;
 use ash::vk;
 use victory_spirv::{
     ComputeKernelConfig, DetilePushArgs, XBOX_64KB_D_32BPP_EQ, compile_rdna2_compute,
-    emit_detile_2d_u32_kernel, emit_fullscreen_mesh_shader_ext, emit_fullscreen_vertex_shader,
-    emit_ray_query_test_kernel, emit_rebar_fma_benchmark_kernel, emit_solid_fragment_shader,
-    emit_textured_fragment_shader, emit_textured_fullscreen_vertex_shader, swizzle_offset_bytes_cpu,
+    compile_rdna2_fragment, emit_detile_2d_u32_kernel, emit_fullscreen_mesh_shader_ext,
+    emit_fullscreen_vertex_shader, emit_ray_query_test_kernel, emit_rebar_fma_benchmark_kernel,
+    emit_solid_fragment_shader, emit_textured_fragment_shader,
+    emit_textured_fullscreen_vertex_shader, swizzle_offset_bytes_cpu,
 };
 use victory_vk::pipeline::ComputePushArgs;
 use victory_vk::{
@@ -1022,4 +1023,114 @@ fn vk_command_stream_fuses_compute_barrier_and_mesh_draw_on_rtx5070() {
         }
     }
     println!("VkCommandStream fused Compute + Coalesced Barrier + VK_EXT_mesh_shader replay PASS!");
+}
+
+#[test]
+fn rdna2_pixel_shader_samples_texture_and_exports_mrt0_on_rtx5070() {
+    let ctx = VkContext::new("victory-vk-rdna2-ps-test").expect("Vulkan 1.4 context");
+    assert!(ctx.caps.has_descriptor_buffer);
+
+    let arena = RebarArena::new(&ctx, 4 * 1024 * 1024).expect("ReBAR arena");
+    let mut ring = CommandRing::new(&ctx, ctx.queues.graphics, ctx.graphics_queue, 2).expect("ring");
+
+    // 2x2 RGBA8 texture:
+    //   (0,0)=Red(255,0,0,255), (1,0)=Green(0,255,0,255), (0,1)=Blue(0,0,255,255), (1,1)=White
+    let tex_bytes: [u8; 16] = [
+        255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+    ];
+    let tex = SampledTexture2D::from_rebar_rgba8(&ctx, &mut ring, &arena, 2, 2, &tex_bytes)
+        .expect("upload texture");
+
+    // Real GFX10 RDNA2 Pixel Shader machine code:
+    //   image_sample v[2:5], v[0:1], s[0:7], s[8:11] dmask:0xf dim:SQ_RSRC_IMG_2D
+    //     MIMG w0: (0x3c << 26) | (op=0x20 << 18) | (dmask=0xf << 8) | (dim=1 << 3)
+    //     MIMG w1: (ssamp=2 << 26) | (srsrc=0 << 21) | (vdata=2 << 8) | (vaddr=0)
+    //   v_mul_f32_e32 v2, 0.5, v2  (tint red channel by 0.5! VOP2 op=0x08, vdst=2, vsrc1=2, src0=240 (0.5))
+    //   exp mrt0 v2, v3, v4, v5 done
+    //     EXP w0: (0x3e << 26) | (done=1 << 11) | (target=0 << 4) | (en=0xf)
+    //     EXP w1: (v5 << 24) | (v4 << 16) | (v3 << 8) | v2
+    //   s_endpgm
+    let img_w0: u32 = (0x3c << 26) | (0x20 << 18) | (0xf << 8) | (1 << 3);
+    let img_w1: u32 = (2 << 26) | (0 << 21) | (2 << 8) | 0;
+    let mul_red: u32 = (0x08 << 25) | (2 << 17) | (2 << 9) | 240;
+    let exp_w0: u32 = (0x3e << 26) | (1 << 11) | (0 << 4) | 0xf;
+    let exp_w1: u32 = (5 << 24) | (4 << 16) | (3 << 8) | 2;
+    let endpgm: u32 = 0xbf81_0000;
+
+    let mut code = Vec::new();
+    for w in [img_w0, img_w1, mul_red, exp_w0, exp_w1, endpgm] {
+        code.extend_from_slice(&w.to_le_bytes());
+    }
+
+    let prog = victory_shader::ir::build(&code, false, 8).expect("RDNA2 PS decode -> IR");
+    let frag_spv = compile_rdna2_fragment(&prog).expect("RDNA2 PS -> SPIR-V 1.5 Fragment");
+    let vert_spv = emit_textured_fullscreen_vertex_shader();
+
+    let pipe = GraphicsPipeline::from_vert_frag_textured_desc_buf(
+        &ctx,
+        &vert_spv,
+        &frag_spv,
+        vk::Format::R8G8B8A8_UNORM,
+    )
+    .expect("RDNA2 PS textured descriptor-buffer pipeline");
+    let set_layout = pipe.set_layout.expect("set layout");
+
+    let desc_heap = DescriptorBufferHeap::new(&ctx, 64 * 1024).expect("desc heap");
+    let off_img = desc_heap.binding_offset(set_layout, 0) as usize;
+    let off_samp = desc_heap.binding_offset(set_layout, 1) as usize;
+    desc_heap.write_sampled_image_descriptor(
+        off_img,
+        tex.view,
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+    );
+    desc_heap.write_sampler_descriptor(off_samp, tex.sampler);
+
+    let rt = DynamicRenderTarget::new(&ctx, 64, 64, vk::Format::R8G8B8A8_UNORM).expect("RT");
+    let readback = arena.alloc(64 * 64 * 4, 256).expect("readback");
+
+    let cmd = ring.begin().expect("begin");
+    rt.cmd_transition(
+        cmd,
+        vk::ImageLayout::UNDEFINED,
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        vk::PipelineStageFlags2::TOP_OF_PIPE,
+        vk::AccessFlags2::NONE,
+        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+    );
+    rt.cmd_begin_clear_rendering(cmd, [0.0, 0.0, 0.0, 1.0]);
+    pipe.cmd_bind_and_set_viewport(cmd, 64, 64);
+    desc_heap.cmd_bind(cmd);
+    desc_heap.cmd_set_offset(cmd, vk::PipelineBindPoint::GRAPHICS, pipe.layout, 0, 0);
+    pipe.cmd_draw(cmd, 3);
+    rt.cmd_end_rendering(cmd);
+    rt.cmd_transition(
+        cmd,
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+        vk::PipelineStageFlags2::TRANSFER,
+        vk::AccessFlags2::TRANSFER_READ,
+    );
+    rt.cmd_copy_to_buffer(cmd, arena.buffer, readback.offset);
+    let done = ring.submit(None).expect("submit");
+    ctx.wait_timeline(done, u64::MAX).expect("wait");
+
+    unsafe {
+        let px = readback.as_slice::<u8>(64 * 64 * 4);
+        let at = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 64 + x) * 4;
+            [px[i], px[i + 1], px[i + 2], px[i + 3]]
+        };
+        // Top-left sampled Red(255,0,0,255) * 0.5 red -> (128, 0, 0, 255)!
+        let tl = at(8, 8);
+        assert!((tl[0] as i32 - 128).abs() <= 1 && tl[1] == 0 && tl[2] == 0 && tl[3] == 255, "TL got {tl:?}");
+        // Top-right sampled Green(0,255,0,255) -> unchanged (0, 255, 0, 255)!
+        assert_eq!(at(48, 8), [0, 255, 0, 255]);
+        // Bottom-right sampled White(255,255,255,255) * 0.5 red -> (128, 255, 255, 255)!
+        let br = at(48, 48);
+        assert!((br[0] as i32 - 128).abs() <= 1 && br[1] == 255 && br[2] == 255 && br[3] == 255, "BR got {br:?}");
+    }
+    println!("REAL RDNA2 Pixel Shader (image_sample + v_mul_f32 + exp mrt0) -> RTX 5070: 100% EXACT PASS!");
 }
