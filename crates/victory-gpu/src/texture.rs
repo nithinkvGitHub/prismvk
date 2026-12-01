@@ -2699,6 +2699,23 @@ impl Staging {
                 linear.fill(0);
                 continue;
             }
+            if mip == 0
+                && slice == 0
+                && f.Depth == 1
+                && self.layout.desc.swizzle == victory_formats::texture::Swizzle::SW_64KB_D
+                && self.layout.desc.element_bytes == 4
+                && self.layout.desc.block == 1
+                && pitch == (f.Width as usize) * 4
+                && tiled.len() >= linear.len()
+                && crate::vk_bridge::try_gpu_detile_64kb_d_32bpp(
+                    &tiled[..linear.len()],
+                    linear,
+                    f.Width,
+                    f.Height,
+                )
+            {
+                continue;
+            }
             if let Err(e) =
                 self.layout
                     .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)

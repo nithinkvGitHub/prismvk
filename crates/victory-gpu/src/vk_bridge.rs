@@ -21,8 +21,18 @@ use victory_spirv::{
 use victory_vk::VkHost;
 
 static AUDIT_ENABLED: OnceLock<bool> = OnceLock::new();
+static VK_DETILE_ENABLED: OnceLock<bool> = OnceLock::new();
 static VK_HOST: OnceLock<Option<Mutex<VkHost>>> = OnceLock::new();
 static AUDIT_STATE: OnceLock<Mutex<AuditState>> = OnceLock::new();
+
+#[inline]
+pub fn vk_detile_enabled() -> bool {
+    *VK_DETILE_ENABLED.get_or_init(|| {
+        std::env::var("VICTORY_VK_DETILE")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    })
+}
 
 #[derive(Default)]
 struct AuditState {
@@ -153,13 +163,16 @@ pub fn audit_xbox_shader_container(container_bytes: &[u8]) {
 }
 
 /// Offloads a 32bpp Xbox `64KB_D` texture detile directly to the RTX 5070 Vulkan 1.4
-/// Async Compute queue when `VICTORY_BACKEND=vk` is active.
+/// Async Compute queue when `VICTORY_VK_DETILE=1` + `VICTORY_BACKEND=vk` are active.
 pub fn try_gpu_detile_64kb_d_32bpp(
     swizzled_src: &[u8],
     linear_dst: &mut [u8],
     width: u32,
     height: u32,
 ) -> bool {
+    if !vk_detile_enabled() {
+        return false;
+    }
     let Some(lock) = ensure_vk_host() else {
         return false;
     };

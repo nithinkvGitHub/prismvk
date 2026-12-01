@@ -21,6 +21,7 @@ use crate::device::{VkContext, VkError};
 use crate::pipeline::{ComputePipeline, ComputePushArgs};
 use crate::rebar::{RebarAllocation, RebarArena};
 use crate::sparse::SparseTexturePool;
+use crate::swapchain::VkSwapchain;
 
 /// A single compute dispatch queued into a coalesced `VkHost` submission batch.
 #[derive(Debug, Clone, Copy)]
@@ -44,6 +45,7 @@ pub struct ComputeDispatchJob {
 pub struct VkHost {
     compute_pipelines: HashMap<u64, ComputePipeline>,
     guest_buffers: HashMap<u64, RebarAllocation>,
+    pub swapchain: Option<VkSwapchain>,
     pub detile_64kb_d: ComputePipeline,
     pub compute_ring: CommandRing,
     pub gfx_ring: CommandRing,
@@ -92,9 +94,28 @@ impl VkHost {
             gfx_ring,
             compute_ring,
             detile_64kb_d,
+            swapchain: None,
             guest_buffers: HashMap::new(),
             compute_pipelines: HashMap::new(),
         })
+    }
+
+    /// Attaches a Win32 `VK_KHR_swapchain` (`HWND`) to this `VkHost` for direct Vulkan presentation.
+    ///
+    /// # Safety
+    /// `hinstance` and `hwnd` must be valid Win32 handles that outlive `self.swapchain`.
+    pub unsafe fn attach_swapchain_win32(
+        &mut self,
+        hinstance: *const std::ffi::c_void,
+        hwnd: *const std::ffi::c_void,
+        width: u32,
+        height: u32,
+        vsync: bool,
+    ) -> Result<(), VkError> {
+        self.swapchain = None;
+        let sc = unsafe { VkSwapchain::new_win32(&self.ctx, hinstance, hwnd, width, height, vsync)? };
+        self.swapchain = Some(sc);
+        Ok(())
     }
 
     /// Maps an Xbox guest GPU virtual address directly into persistently mapped ReBAR VRAM.
