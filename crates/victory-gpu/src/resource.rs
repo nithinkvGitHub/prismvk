@@ -4133,10 +4133,14 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     let now_ms = crate::host::now_ms();
     let frame = crate::frame::current();
     let over_budget = video.is_some_and(|[budget, used, ..]| used >= budget);
+    // Keep recently-seen foliage/world textures safe from blinking (30-60 s idle
+    // window instead of 4-15 s), while still reclaiming neighborhoods driven past
+    // a minute ago so VRAM never crosses 100% budget and triggers 500 ms WDDM
+    // MakeResident paging freezes.
     let evict_idle_ms = if over_budget {
-        3_000
+        10_000
     } else {
-        idle_ms.clamp(4_000, 15_000)
+        idle_ms.clamp(30_000, 60_000)
     };
     let cutoff = record_frame_ring(frame, now_ms, evict_idle_ms);
     // (After the ring above, which a flush reads with the switch off too.)

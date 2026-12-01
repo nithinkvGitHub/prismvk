@@ -127,8 +127,10 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_PIPELINE_BOOK", "1"),
     // Memory stack (skornuta): texture slots left unused are given back, old command allocators
     // are taken anew, small buffers share card memory (off since .8; on again 2026-11-28)
-    // Off (matches foxhound): SLOT_EVICT=1 evicted 48k+ texture slots (820 within 2s), blinking vegetation/bushes.
-    ("VICTORY_SLOT_EVICT", "0"),
+    // On with 30-60s long-idle window (resource.rs): reclaims textures from neighborhoods
+    // driven past a minute ago to prevent >100% VRAM WDDM MakeResident freezes (548 ms stalls)
+    // and UI black blocks, without evicting active vegetation/bushes.
+    ("VICTORY_SLOT_EVICT", "1"),
     ("VICTORY_SAMPLED_MARKS", "1"),
     // Off (2026-11-28): textures it let go flickered on foliage in play.
     ("VICTORY_SAMPLED_EVICT", "0"),
