@@ -1,0 +1,24 @@
+//! Direct RDNA2 SSA IR → Native Warp32 SPIR-V 1.5/1.6 Compiler (`victory-spirv`).
+//!
+//! Bypasses DXIL completely:
+//! - Consumes `victory_shader::ir::Program` (already decoded from GFX10/RDNA2 ISA).
+//! - Emits clean SPIR-V binary words (`Vec<u32>`) using `PhysicalStorageBuffer64`
+//!   (`VK_KHR_buffer_device_address`) for zero-copy ReBAR VRAM access.
+//! - Applies `Restrict` and `NonWritable` decorations so NVIDIA's `ptxas` keeps L1
+//!   cache hot instead of emitting conservative memory barriers.
+
+pub mod lower;
+pub mod spv;
+
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum SpirvError {
+    #[error("unsupported RDNA2 instruction in SPIR-V lowerer: {0}")]
+    UnsupportedInst(String),
+    #[error("invalid IR: {0}")]
+    InvalidIr(&'static str),
+}
+
+pub use lower::{ComputeKernelConfig, compile_rdna2_compute, emit_rebar_fma_benchmark_kernel};
+pub use spv::ModuleBuilder;

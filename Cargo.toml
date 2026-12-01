@@ -19,6 +19,8 @@ victory-loader = { path = "crates/victory-loader" }
 victory-hle = { path = "crates/victory-hle" }
 victory-gpu = { path = "crates/victory-gpu" }
 victory-shader = { path = "crates/victory-shader" }
+victory-spirv = { path = "crates/victory-spirv" }
+victory-vk = { path = "crates/victory-vk" }
 victory-formats = { path = "crates/victory-formats" }
 victory-pipeline = { path = "crates/victory-pipeline" }
 victory-game = { path = "crates/victory-game" }
@@ -44,6 +46,8 @@ walkdir = "2.5.1"
 tempfile = "3.27.0"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
+# Vulkan 1.4 bindings for the hybrid ReBAR + Async Compute GPU backend (pure Rust).
+ash = "0.38"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
