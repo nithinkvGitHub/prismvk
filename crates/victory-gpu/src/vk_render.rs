@@ -95,48 +95,50 @@ pub fn cache_spirv_shader(hash: u64, stage: &'static str, words: Vec<u32>) {
     }
 
     if stage == "cs" {
+        let mut compiled = None;
         if let Some(lock) = crate::vk_bridge::ensure_vk_host() {
             let mut host = lock.lock().unwrap_or_else(|e| e.into_inner());
             if host.compiled_pipeline_count() < 1024 {
-                match host.cache_compute_spirv(hash, &words) {
-                    Ok(true) => {
-                        let mut s = session().lock().unwrap_or_else(|e| e.into_inner());
-                        s.vk_pipes_ok += 1;
-                    }
-                    Ok(false) => {}
-                    Err(_) => {
-                        let mut s = session().lock().unwrap_or_else(|e| e.into_inner());
-                        s.vk_pipes_err += 1;
-                    }
-                }
+                compiled = Some(host.cache_compute_spirv(hash, &words));
             }
         }
+        // Always acquire `session()` AFTER releasing `VK_HOST` (strict lock ordering).
+        let mut s = session().lock().unwrap_or_else(|e| e.into_inner());
+        match compiled {
+            Some(Ok(true)) => s.vk_pipes_ok += 1,
+            Some(Err(_)) => s.vk_pipes_err += 1,
+            _ => {}
+        }
+        s.spirv_cache
+            .entry(hash)
+            .or_insert(CachedSpirvShader { stage, words });
+        return;
     } else if stage == "vs" || stage == "ms" {
         let ps_opt = {
             let s = session().lock().unwrap_or_else(|e| e.into_inner());
             s.sample_ps_spirv.clone()
         };
+        let mut compiled = None;
         if let (Some(ps_spv), Some(lock)) = (ps_opt, crate::vk_bridge::ensure_vk_host()) {
             let mut host = lock.lock().unwrap_or_else(|e| e.into_inner());
             if host.compiled_graphics_pipeline_count() < 128 {
-                let res = if stage == "ms" {
+                compiled = Some(if stage == "ms" {
                     host.cache_graphics_ms_ps_rgba8(hash, &words, &ps_spv)
                 } else {
                     host.cache_graphics_vs_ps_rgba8(hash, &words, &ps_spv)
-                };
-                match res {
-                    Ok(true) => {
-                        let mut s = session().lock().unwrap_or_else(|e| e.into_inner());
-                        s.vk_gfx_pipes_ok += 1;
-                    }
-                    Ok(false) => {}
-                    Err(_) => {
-                        let mut s = session().lock().unwrap_or_else(|e| e.into_inner());
-                        s.vk_gfx_pipes_err += 1;
-                    }
-                }
+                });
             }
         }
+        let mut s = session().lock().unwrap_or_else(|e| e.into_inner());
+        match compiled {
+            Some(Ok(true)) => s.vk_gfx_pipes_ok += 1,
+            Some(Err(_)) => s.vk_gfx_pipes_err += 1,
+            _ => {}
+        }
+        s.spirv_cache
+            .entry(hash)
+            .or_insert(CachedSpirvShader { stage, words });
+        return;
     }
 
     let mut s = session().lock().unwrap_or_else(|e| e.into_inner());
@@ -151,14 +153,18 @@ pub fn register_guest_buffer(guest_va: u64, size_bytes: u64) {
     if !is_vk_render_enabled() || guest_va == 0 || size_bytes == 0 || size_bytes > 16 * 1024 * 1024 {
         return;
     }
+    let mut mapped = false;
     if let Some(lock) = crate::vk_bridge::ensure_vk_host() {
         let mut host = lock.lock().unwrap_or_else(|e| e.into_inner());
         if host.lookup_guest_buffer(guest_va).is_none()
             && host.map_guest_buffer(guest_va, size_bytes, 256).is_ok()
         {
-            let mut s = session().lock().unwrap_or_else(|e| e.into_inner());
-            s.rebar_buffers_mapped += 1;
+            mapped = true;
         }
+    }
+    if mapped {
+        let mut s = session().lock().unwrap_or_else(|e| e.into_inner());
+        s.rebar_buffers_mapped += 1;
     }
 }
 
@@ -209,14 +215,34 @@ pub fn on_frame_present(hwnd: isize, width: u32, height: u32) {
     if !is_vk_render_enabled() {
         return;
     }
-    let mut s = session().lock().unwrap_or_else(|e| e.into_inner());
-    s.frames_presented += 1;
-    s.total_barriers_coalesced += s.stream.stats_barriers_coalesced as u64;
+    let need_swapchain = {
+        let mut s = session().lock().unwrap_or_else(|e| e.into_inner());
+        s.frames_presented += 1;
+        s.total_barriers_coalesced += s.stream.stats_barriers_coalesced as u64;
+        if s.frames_presented % 120 == 0 {
+            info!(
+                frames = s.frames_presented,
+                spirv_cached = s.spirv_cache.len(),
+                vk_pipes_ok = s.vk_pipes_ok,
+                vk_pipes_err = s.vk_pipes_err,
+                vk_gfx_pipes_ok = s.vk_gfx_pipes_ok,
+                vk_gfx_pipes_err = s.vk_gfx_pipes_err,
+                rebar_buffers = s.rebar_buffers_mapped,
+                dispatches = s.total_dispatches,
+                mesh_dispatches = s.total_mesh_dispatches,
+                barriers_coalesced = s.total_barriers_coalesced,
+                swapchain = s.swapchain_attached,
+                "vk_render phase 9.3 live Vulkan frame bridge"
+            );
+        }
+        s.stream = VkCommandStream::new();
+        !s.swapchain_attached && hwnd != 0 && width > 0 && height > 0
+    };
 
-    if !s.swapchain_attached && hwnd != 0 && width > 0 && height > 0 {
-        if let Some(lock) = crate::vk_bridge::ensure_vk_host() {
+    if need_swapchain {
+        let attached = if let Some(lock) = crate::vk_bridge::ensure_vk_host() {
             let mut host = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let ok = unsafe {
+            unsafe {
                 host.attach_swapchain_win32(
                     std::ptr::null(),
                     hwnd as *const std::ffi::c_void,
@@ -225,28 +251,13 @@ pub fn on_frame_present(hwnd: isize, width: u32, height: u32) {
                     false,
                 )
                 .is_ok()
-            };
-            if ok {
-                s.swapchain_attached = true;
             }
+        } else {
+            false
+        };
+        if attached {
+            let mut s = session().lock().unwrap_or_else(|e| e.into_inner());
+            s.swapchain_attached = true;
         }
     }
-
-    if s.frames_presented % 120 == 0 {
-        info!(
-            frames = s.frames_presented,
-            spirv_cached = s.spirv_cache.len(),
-            vk_pipes_ok = s.vk_pipes_ok,
-            vk_pipes_err = s.vk_pipes_err,
-            vk_gfx_pipes_ok = s.vk_gfx_pipes_ok,
-            vk_gfx_pipes_err = s.vk_gfx_pipes_err,
-            rebar_buffers = s.rebar_buffers_mapped,
-            dispatches = s.total_dispatches,
-            mesh_dispatches = s.total_mesh_dispatches,
-            barriers_coalesced = s.total_barriers_coalesced,
-            swapchain = s.swapchain_attached,
-            "vk_render phase 9.3 live Vulkan frame bridge"
-        );
-    }
-    s.stream = VkCommandStream::new();
 }
