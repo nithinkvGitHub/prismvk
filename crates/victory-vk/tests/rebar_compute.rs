@@ -5,12 +5,13 @@ use std::time::Instant;
 use ash::vk;
 use victory_spirv::{
     ComputeKernelConfig, DetilePushArgs, XBOX_64KB_D_32BPP_EQ, compile_rdna2_compute,
-    emit_detile_2d_u32_kernel, emit_rebar_fma_benchmark_kernel, swizzle_offset_bytes_cpu,
+    emit_detile_2d_u32_kernel, emit_fullscreen_mesh_shader_ext, emit_fullscreen_vertex_shader,
+    emit_rebar_fma_benchmark_kernel, emit_solid_fragment_shader, swizzle_offset_bytes_cpu,
 };
 use victory_vk::pipeline::ComputePushArgs;
 use victory_vk::{
     BarrierBatch, CommandRing, ComputePipeline, DescriptorBufferHeap, DynamicRenderTarget,
-    RebarArena, SparseTexturePool, VkContext,
+    GraphicsPipeline, RebarArena, SparseTexturePool, VkContext,
 };
 
 #[test]
@@ -555,4 +556,107 @@ fn gpu_async_compute_detile_64kb_d_4k_texture_on_rtx5070() {
         }
     }
     println!("GPU Async-Compute 4K (4096x4096, 64 MiB) 64KB_D Detile on RTX 5070: {elapsed_us} us (bit-exact PASS!)");
+}
+
+#[test]
+fn vk_graphics_vert_frag_triangle_renders_on_rtx5070() {
+    let ctx = VkContext::new("victory-vk-vert-frag-test").expect("Vulkan 1.4 context");
+    let arena = RebarArena::new(&ctx, 2 * 1024 * 1024).expect("ReBAR arena");
+    let rt = DynamicRenderTarget::new(&ctx, 128, 128, vk::Format::R8G8B8A8_UNORM).expect("RT");
+    let readback = arena.alloc(128 * 128 * 4, 256).expect("readback");
+
+    let vert = emit_fullscreen_vertex_shader();
+    let frag = emit_solid_fragment_shader([0.0, 1.0, 0.5, 1.0]);
+    let pipe = GraphicsPipeline::from_vert_frag(&ctx, &vert, &frag, vk::Format::R8G8B8A8_UNORM)
+        .expect("Vert+Frag pipeline");
+
+    let mut ring = CommandRing::new(&ctx, ctx.queues.graphics, ctx.graphics_queue, 2).expect("ring");
+    let cmd = ring.begin().expect("begin");
+    rt.cmd_transition(
+        cmd,
+        vk::ImageLayout::UNDEFINED,
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        vk::PipelineStageFlags2::TOP_OF_PIPE,
+        vk::AccessFlags2::NONE,
+        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+    );
+    rt.cmd_begin_clear_rendering(cmd, [0.0, 0.0, 0.0, 1.0]);
+    pipe.cmd_bind_and_set_viewport(cmd, 128, 128);
+    pipe.cmd_draw(cmd, 3);
+    rt.cmd_end_rendering(cmd);
+    rt.cmd_transition(
+        cmd,
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+        vk::PipelineStageFlags2::TRANSFER,
+        vk::AccessFlags2::TRANSFER_READ,
+    );
+    rt.cmd_copy_to_buffer(cmd, arena.buffer, readback.offset);
+    let done = ring.submit(None).expect("submit");
+    ctx.wait_timeline(done, u64::MAX).expect("wait");
+
+    unsafe {
+        let px = readback.as_slice::<u8>(128 * 128 * 4);
+        assert_eq!(px[0], 0);
+        assert_eq!(px[1], 255);
+        assert!((px[2] as i32 - 128).abs() <= 1);
+        assert_eq!(px[3], 255);
+    }
+    println!("VK_KHR_dynamic_rendering Vertex+Fragment SPIR-V draw PASS!");
+}
+
+#[test]
+fn vk_ext_mesh_shader_renders_on_rtx5070() {
+    let ctx = VkContext::new("victory-vk-mesh-test").expect("Vulkan 1.4 context");
+    assert!(ctx.caps.has_mesh_shader, "RTX 5070 must support VK_EXT_mesh_shader");
+    assert!(ctx.caps.has_ray_query, "RTX 5070 must support VK_KHR_ray_query");
+
+    let arena = RebarArena::new(&ctx, 2 * 1024 * 1024).expect("ReBAR arena");
+    let rt = DynamicRenderTarget::new(&ctx, 128, 128, vk::Format::R8G8B8A8_UNORM).expect("RT");
+    let readback = arena.alloc(128 * 128 * 4, 256).expect("readback");
+
+    let mesh = emit_fullscreen_mesh_shader_ext();
+    let frag = emit_solid_fragment_shader([0.5, 0.25, 1.0, 1.0]);
+    let pipe = GraphicsPipeline::from_mesh_frag(&ctx, &mesh, &frag, vk::Format::R8G8B8A8_UNORM)
+        .expect("VK_EXT_mesh_shader pipeline");
+
+    let mut ring = CommandRing::new(&ctx, ctx.queues.graphics, ctx.graphics_queue, 2).expect("ring");
+    let cmd = ring.begin().expect("begin");
+    rt.cmd_transition(
+        cmd,
+        vk::ImageLayout::UNDEFINED,
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        vk::PipelineStageFlags2::TOP_OF_PIPE,
+        vk::AccessFlags2::NONE,
+        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+    );
+    rt.cmd_begin_clear_rendering(cmd, [0.0, 0.0, 0.0, 1.0]);
+    pipe.cmd_bind_and_set_viewport(cmd, 128, 128);
+    pipe.cmd_draw_mesh_tasks(cmd, 1, 1, 1);
+    rt.cmd_end_rendering(cmd);
+    rt.cmd_transition(
+        cmd,
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+        vk::PipelineStageFlags2::TRANSFER,
+        vk::AccessFlags2::TRANSFER_READ,
+    );
+    rt.cmd_copy_to_buffer(cmd, arena.buffer, readback.offset);
+    let done = ring.submit(None).expect("submit");
+    ctx.wait_timeline(done, u64::MAX).expect("wait");
+
+    unsafe {
+        let px = readback.as_slice::<u8>(128 * 128 * 4);
+        assert!((px[0] as i32 - 128).abs() <= 1);
+        assert!((px[1] as i32 - 64).abs() <= 1);
+        assert_eq!(px[2], 255);
+        assert_eq!(px[3], 255);
+    }
+    println!("VK_EXT_mesh_shader (SPV_EXT_mesh_shader) native RTX 5070 meshlet draw PASS!");
 }

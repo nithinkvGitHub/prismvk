@@ -172,3 +172,176 @@ impl Drop for DynamicRenderTarget {
         }
     }
 }
+
+/// `VK_KHR_dynamic_rendering` Graphics or `VK_EXT_mesh_shader` Pipeline (zero `VkRenderPass`).
+pub struct GraphicsPipeline {
+    device: ash::Device,
+    mesh_ext: Option<ash::ext::mesh_shader::Device>,
+    pub layout: vk::PipelineLayout,
+    pub pipeline: vk::Pipeline,
+}
+
+impl GraphicsPipeline {
+    /// Creates a traditional Vertex + Fragment pipeline targeting `color_format`.
+    pub fn from_vert_frag(
+        ctx: &VkContext,
+        vert_spv: &[u32],
+        frag_spv: &[u32],
+        color_format: vk::Format,
+    ) -> Result<Self, VkError> {
+        Self::create_internal(ctx, vert_spv, vk::ShaderStageFlags::VERTEX, frag_spv, color_format, false)
+    }
+
+    /// Creates a native `VK_EXT_mesh_shader` Mesh + Fragment pipeline targeting `color_format`.
+    pub fn from_mesh_frag(
+        ctx: &VkContext,
+        mesh_spv: &[u32],
+        frag_spv: &[u32],
+        color_format: vk::Format,
+    ) -> Result<Self, VkError> {
+        Self::create_internal(ctx, mesh_spv, vk::ShaderStageFlags::MESH_EXT, frag_spv, color_format, true)
+    }
+
+    fn create_internal(
+        ctx: &VkContext,
+        geo_spv: &[u32],
+        geo_stage: vk::ShaderStageFlags,
+        frag_spv: &[u32],
+        color_format: vk::Format,
+        is_mesh: bool,
+    ) -> Result<Self, VkError> {
+        let geo_mod = unsafe {
+            ctx.device
+                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(geo_spv), None)?
+        };
+        let frag_mod = unsafe {
+            ctx.device
+                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(frag_spv), None)?
+        };
+
+        let layout = unsafe {
+            ctx.device
+                .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default(), None)?
+        };
+
+        let entry = c"main";
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(geo_stage)
+                .module(geo_mod)
+                .name(entry),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(frag_mod)
+                .name(entry),
+        ];
+
+        let vert_in = vk::PipelineVertexInputStateCreateInfo::default();
+        let input_asm = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1);
+        let raster = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(vk::CullModeFlags::NONE)
+            .front_face(vk::FrontFace::CLOCKWISE)
+            .line_width(1.0);
+        let msaa = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let blend_att = [vk::PipelineColorBlendAttachmentState::default()
+            .color_write_mask(vk::ColorComponentFlags::RGBA)];
+        let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
+        let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dyn_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+
+        let formats = [color_format];
+        let mut rendering_info =
+            vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
+
+        let mut gp_info = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .viewport_state(&viewport_state)
+            .rasterization_state(&raster)
+            .multisample_state(&msaa)
+            .color_blend_state(&blend)
+            .dynamic_state(&dyn_state)
+            .layout(layout)
+            .push_next(&mut rendering_info);
+        if !is_mesh {
+            gp_info = gp_info
+                .vertex_input_state(&vert_in)
+                .input_assembly_state(&input_asm);
+        }
+
+        let res = unsafe {
+            ctx.device
+                .create_graphics_pipelines(vk::PipelineCache::null(), &[gp_info], None)
+        };
+        unsafe {
+            ctx.device.destroy_shader_module(geo_mod, None);
+            ctx.device.destroy_shader_module(frag_mod, None);
+        }
+
+        let pipeline = match res {
+            Ok(mut p) => p.remove(0),
+            Err((_, e)) => {
+                unsafe { ctx.device.destroy_pipeline_layout(layout, None) };
+                return Err(VkError::Vk(e));
+            }
+        };
+
+        let mesh_ext = if is_mesh {
+            Some(ash::ext::mesh_shader::Device::new(&ctx.instance, &ctx.device))
+        } else {
+            None
+        };
+
+        Ok(Self {
+            device: ctx.device.clone(),
+            mesh_ext,
+            layout,
+            pipeline,
+        })
+    }
+
+    pub fn cmd_bind_and_set_viewport(&self, cmd: vk::CommandBuffer, width: u32, height: u32) {
+        let vp = [vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: width as f32,
+            height: height as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        }];
+        let sc = [vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D { width, height },
+        }];
+        unsafe {
+            self.device
+                .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
+            self.device.cmd_set_viewport(cmd, 0, &vp);
+            self.device.cmd_set_scissor(cmd, 0, &sc);
+        }
+    }
+
+    pub fn cmd_draw(&self, cmd: vk::CommandBuffer, vertex_count: u32) {
+        unsafe { self.device.cmd_draw(cmd, vertex_count, 1, 0, 0) };
+    }
+
+    pub fn cmd_draw_mesh_tasks(&self, cmd: vk::CommandBuffer, x: u32, y: u32, z: u32) {
+        if let Some(ext) = &self.mesh_ext {
+            unsafe { ext.cmd_draw_mesh_tasks(cmd, x, y, z) };
+        }
+    }
+}
+
+impl Drop for GraphicsPipeline {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.destroy_pipeline(self.pipeline, None);
+            self.device.destroy_pipeline_layout(self.layout, None);
+        }
+    }
+}

@@ -8,6 +8,7 @@
 //!   cache hot instead of emitting conservative memory barriers.
 
 pub mod detile;
+pub mod graphics;
 pub mod lower;
 pub mod spv;
 
@@ -23,6 +24,9 @@ pub enum SpirvError {
 
 pub use detile::{
     DetilePushArgs, XBOX_64KB_D_32BPP_EQ, emit_detile_2d_u32_kernel, swizzle_offset_bytes_cpu,
+};
+pub use graphics::{
+    emit_fullscreen_mesh_shader_ext, emit_fullscreen_vertex_shader, emit_solid_fragment_shader,
 };
 pub use lower::{ComputeKernelConfig, compile_rdna2_compute, emit_rebar_fma_benchmark_kernel};
 pub use spv::ModuleBuilder;

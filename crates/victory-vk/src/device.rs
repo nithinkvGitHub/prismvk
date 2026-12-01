@@ -255,11 +255,20 @@ impl VkContext {
         let mut mesh_features = vk::PhysicalDeviceMeshShaderFeaturesEXT::default()
             .mesh_shader(true)
             .task_shader(true);
+        let mut accel_features =
+            vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default().acceleration_structure(true);
+        let mut ray_query_features =
+            vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
         if caps.has_descriptor_buffer {
             enabled_exts.push(ash::ext::descriptor_buffer::NAME.as_ptr());
         }
         if caps.has_mesh_shader {
             enabled_exts.push(ash::ext::mesh_shader::NAME.as_ptr());
+        }
+        if caps.has_ray_query {
+            enabled_exts.push(ash::khr::deferred_host_operations::NAME.as_ptr());
+            enabled_exts.push(ash::khr::acceleration_structure::NAME.as_ptr());
+            enabled_exts.push(ash::khr::ray_query::NAME.as_ptr());
         }
 
         let mut device_create = vk::DeviceCreateInfo::default()
@@ -273,6 +282,11 @@ impl VkContext {
         }
         if caps.has_mesh_shader {
             device_create = device_create.push_next(&mut mesh_features);
+        }
+        if caps.has_ray_query {
+            device_create = device_create
+                .push_next(&mut accel_features)
+                .push_next(&mut ray_query_features);
         }
 
         let device = unsafe { instance.create_device(physical_device, &device_create, None)? };

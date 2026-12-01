@@ -22,7 +22,7 @@ pub use desc::{DescriptorBufferHeap, DescriptorSizes};
 pub use device::{QueueFamilies, VkContext, VkError};
 pub use pipeline::ComputePipeline;
 pub use rebar::{RebarAllocation, RebarArena};
-pub use render::DynamicRenderTarget;
+pub use render::{DynamicRenderTarget, GraphicsPipeline};
 pub use sparse::SparseTexturePool;
 pub use swapchain::VkSwapchain;
 

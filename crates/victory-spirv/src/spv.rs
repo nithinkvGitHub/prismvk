@@ -15,6 +15,8 @@ pub const CAP_INT64: u32 = 11;
 pub const CAP_GROUP_NON_UNIFORM: u32 = 61;
 pub const CAP_GROUP_NON_UNIFORM_BALLOT: u32 = 64;
 pub const CAP_GROUP_NON_UNIFORM_SHUFFLE: u32 = 65;
+pub const CAP_RAY_QUERY_KHR: u32 = 4472;
+pub const CAP_MESH_SHADING_EXT: u32 = 5283;
 pub const CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES: u32 = 5347;
 
 // Addressing & Memory Models
@@ -22,11 +24,19 @@ pub const ADDR_PHYSICAL_STORAGE_BUFFER_64: u32 = 5348;
 pub const MEM_GLSL450: u32 = 1;
 
 // Execution Models & Modes
+pub const EXEC_MODEL_VERTEX: u32 = 0;
+pub const EXEC_MODEL_FRAGMENT: u32 = 4;
 pub const EXEC_MODEL_GL_COMPUTE: u32 = 5;
+pub const EXEC_MODEL_MESH_EXT: u32 = 5365;
+pub const EXEC_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
 pub const EXEC_MODE_LOCAL_SIZE: u32 = 17;
+pub const EXEC_MODE_OUTPUT_VERTICES: u32 = 26;
+pub const EXEC_MODE_OUTPUT_TRIANGLES_EXT: u32 = 5298;
+pub const EXEC_MODE_OUTPUT_PRIMITIVES_EXT: u32 = 5270;
 
 // Storage Classes
 pub const STORAGE_INPUT: u32 = 1;
+pub const STORAGE_OUTPUT: u32 = 3;
 pub const STORAGE_WORKGROUP: u32 = 4;
 pub const STORAGE_FUNCTION: u32 = 7;
 pub const STORAGE_PUSH_CONSTANT: u32 = 9;
@@ -38,13 +48,17 @@ pub const DEC_ARRAY_STRIDE: u32 = 6;
 pub const DEC_BUILTIN: u32 = 11;
 pub const DEC_RESTRICT: u32 = 19;
 pub const DEC_NON_WRITABLE: u32 = 24;
+pub const DEC_LOCATION: u32 = 30;
 pub const DEC_OFFSET: u32 = 35;
 
 // BuiltIns
+pub const BUILTIN_POSITION: u32 = 0;
 pub const BUILTIN_WORKGROUP_ID: u32 = 26;
 pub const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
 pub const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
 pub const BUILTIN_LOCAL_INVOCATION_INDEX: u32 = 29;
+pub const BUILTIN_VERTEX_INDEX: u32 = 42;
+pub const BUILTIN_PRIMITIVE_TRIANGLE_INDICES_EXT: u32 = 5294;
 
 // Scopes & Memory Semantics (for OpControlBarrier / s_barrier)
 pub const SCOPE_WORKGROUP: u32 = 2;
@@ -81,6 +95,7 @@ pub const OP_TYPE_FUNCTION: u16 = 33;
 pub const OP_CONSTANT_TRUE: u16 = 41;
 pub const OP_CONSTANT_FALSE: u16 = 42;
 pub const OP_CONSTANT: u16 = 43;
+pub const OP_CONSTANT_COMPOSITE: u16 = 44;
 pub const OP_FUNCTION: u16 = 54;
 pub const OP_FUNCTION_END: u16 = 56;
 pub const OP_VARIABLE: u16 = 59;
@@ -89,7 +104,13 @@ pub const OP_STORE: u16 = 62;
 pub const OP_ACCESS_CHAIN: u16 = 65;
 pub const OP_DECORATE: u16 = 71;
 pub const OP_MEMBER_DECORATE: u16 = 72;
+pub const OP_COMPOSITE_CONSTRUCT: u16 = 80;
 pub const OP_COMPOSITE_EXTRACT: u16 = 81;
+pub const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
+pub const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
+pub const OP_IMAGE_FETCH: u16 = 95;
+pub const OP_IMAGE_READ: u16 = 98;
+pub const OP_IMAGE_WRITE: u16 = 99;
 pub const OP_CONVERT_F_TO_U: u16 = 109;
 pub const OP_CONVERT_F_TO_S: u16 = 110;
 pub const OP_CONVERT_S_TO_F: u16 = 111;
@@ -156,6 +177,7 @@ pub const OP_RETURN: u16 = 253;
 pub const OP_GROUP_NON_UNIFORM_BROADCAST_FIRST: u16 = 338;
 pub const OP_GROUP_NON_UNIFORM_BALLOT: u16 = 339;
 pub const OP_GROUP_NON_UNIFORM_SHUFFLE: u16 = 345;
+pub const OP_SET_MESH_OUTPUTS_EXT: u16 = 5295;
 
 // GLSL.std.450 Extended Instructions
 pub const GLSL_FABS: u32 = 4;
@@ -375,6 +397,16 @@ impl ModuleBuilder {
     pub fn constant_f32(&mut self, ty_f32: u32, val: f32) -> u32 {
         let id = self.fresh_id();
         push_inst(&mut self.types_globals, OP_CONSTANT, &[ty_f32, id, val.to_bits()]);
+        id
+    }
+
+    pub fn constant_composite(&mut self, ty: u32, constituents: &[u32]) -> u32 {
+        let id = self.fresh_id();
+        let mut ops = Vec::with_capacity(2 + constituents.len());
+        ops.push(ty);
+        ops.push(id);
+        ops.extend_from_slice(constituents);
+        push_inst(&mut self.types_globals, OP_CONSTANT_COMPOSITE, &ops);
         id
     }
 
