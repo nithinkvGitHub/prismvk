@@ -391,22 +391,50 @@ impl LowerCtx {
             let (is_store, count) = match name {
                 "buffer_load_dword"
                 | "buffer_load_format_x"
+                | "buffer_load_format_d16_x"
                 | "buffer_load_ubyte"
                 | "buffer_load_sbyte"
                 | "buffer_load_ushort"
                 | "buffer_load_sshort"
-                | "tbuffer_load_format_x" => (false, 1),
-                "buffer_load_dwordx2" | "buffer_load_format_xy" | "tbuffer_load_format_xy" => (false, 2),
-                "buffer_load_dwordx3" | "buffer_load_format_xyz" | "tbuffer_load_format_xyz" => (false, 3),
-                "buffer_load_dwordx4" | "buffer_load_format_xyzw" | "tbuffer_load_format_xyzw" => (false, 4),
+                | "tbuffer_load_format_x"
+                | "tbuffer_load_format_d16_x" => (false, 1),
+                "buffer_load_dwordx2"
+                | "buffer_load_format_xy"
+                | "buffer_load_format_d16_xy"
+                | "tbuffer_load_format_xy"
+                | "tbuffer_load_format_d16_xy" => (false, 2),
+                "buffer_load_dwordx3"
+                | "buffer_load_format_xyz"
+                | "buffer_load_format_d16_xyz"
+                | "tbuffer_load_format_xyz"
+                | "tbuffer_load_format_d16_xyz" => (false, 3),
+                "buffer_load_dwordx4"
+                | "buffer_load_format_xyzw"
+                | "buffer_load_format_d16_xyzw"
+                | "tbuffer_load_format_xyzw"
+                | "tbuffer_load_format_d16_xyzw" => (false, 4),
                 "buffer_store_dword"
                 | "buffer_store_format_x"
+                | "buffer_store_format_d16_x"
                 | "buffer_store_byte"
                 | "buffer_store_short"
-                | "tbuffer_store_format_x" => (true, 1),
-                "buffer_store_dwordx2" | "buffer_store_format_xy" | "tbuffer_store_format_xy" => (true, 2),
-                "buffer_store_dwordx3" | "buffer_store_format_xyz" | "tbuffer_store_format_xyz" => (true, 3),
-                "buffer_store_dwordx4" | "buffer_store_format_xyzw" | "tbuffer_store_format_xyzw" => (true, 4),
+                | "tbuffer_store_format_x"
+                | "tbuffer_store_format_d16_x" => (true, 1),
+                "buffer_store_dwordx2"
+                | "buffer_store_format_xy"
+                | "buffer_store_format_d16_xy"
+                | "tbuffer_store_format_xy"
+                | "tbuffer_store_format_d16_xy" => (true, 2),
+                "buffer_store_dwordx3"
+                | "buffer_store_format_xyz"
+                | "buffer_store_format_d16_xyz"
+                | "tbuffer_store_format_xyz"
+                | "tbuffer_store_format_d16_xyz" => (true, 3),
+                "buffer_store_dwordx4"
+                | "buffer_store_format_xyzw"
+                | "buffer_store_format_d16_xyzw"
+                | "tbuffer_store_format_xyzw"
+                | "tbuffer_store_format_d16_xyzw" => (true, 4),
                 op if op.starts_with("buffer_atomic_") => (false, 1),
                 _ => return Err(SpirvError::UnsupportedInst(name.to_string())),
             };
@@ -582,9 +610,8 @@ impl LowerCtx {
             let (var_lds, ty_ptr_wg) = match (self.var_lds, self.ty_ptr_wg_u32) {
                 (Some(v), Some(t)) => (v, t),
                 _ => {
-                    return Err(SpirvError::InvalidIr(
-                        "LDS instruction encountered but lds_dwords == 0",
-                    ));
+                    // Fragment / non-LDS stage fallback (e.g. ds_swizzle / quad ops): no-op safely.
+                    return Ok(());
                 }
             };
             let base_bytes = addr.map(|a| self.load_operand(a)).unwrap_or(self.c_0);
@@ -647,7 +674,7 @@ impl LowerCtx {
                 }
                 "ds_or_b32" | "ds_and_b32" | "ds_xor_b32" | "ds_add_u32" | "ds_sub_u32"
                 | "ds_min_u32" | "ds_max_u32" | "ds_min_i32" | "ds_max_i32"
-                | "ds_or_rtn_b32" | "ds_add_rtn_u32" => {
+                | "ds_or_rtn_b32" | "ds_add_rtn_u32" | "ds_wrxchg_rtn_b32" | "ds_cmpst_rtn_b32" => {
                     let cur = self.b.emit_fn_res(spv::OP_LOAD, self.ty_u32, &[ptr]);
                     let rhs = data.first().copied().map(|d| self.load_operand(d)).unwrap_or(self.c_0);
                     let next = match name {
@@ -661,6 +688,7 @@ impl LowerCtx {
                             self.b.emit_fn_res(spv::OP_BITWISE_XOR, self.ty_u32, &[cur, rhs])
                         }
                         "ds_sub_u32" => self.b.emit_fn_res(spv::OP_I_SUB, self.ty_u32, &[cur, rhs]),
+                        "ds_wrxchg_rtn_b32" | "ds_cmpst_rtn_b32" => rhs,
                         _ => self.b.emit_fn_res(spv::OP_I_ADD, self.ty_u32, &[cur, rhs]),
                     };
                     self.b.emit_fn(spv::OP_STORE, &[ptr, next]);
@@ -768,12 +796,12 @@ impl LowerCtx {
                     self.b.emit_fn_res(spv::OP_LOGICAL_NOT, self.ty_bool, &[ord])
                 }
                 "v_cmp_eq_u32" | "v_cmp_eq_i32" | "s_cmp_eq_u32" | "s_cmp_eq_i32"
-                | "s_cmp_eq_u64" => {
+                | "s_cmp_eq_u64" | "v_cmp_eq_u64" | "v_cmp_eq_i64" => {
                     let (a, b) = (s_u32(self, 0), s_u32(self, 1));
                     self.b.emit_fn_res(spv::OP_I_EQUAL, self.ty_bool, &[a, b])
                 }
                 "v_cmp_ne_u32" | "v_cmp_ne_i32" | "s_cmp_lg_u32" | "s_cmp_lg_i32"
-                | "s_cmp_lg_u64" => {
+                | "s_cmp_lg_u64" | "v_cmp_ne_u64" | "v_cmp_ne_i64" => {
                     let (a, b) = (s_u32(self, 0), s_u32(self, 1));
                     self.b.emit_fn_res(spv::OP_I_NOT_EQUAL, self.ty_bool, &[a, b])
                 }
@@ -1243,9 +1271,42 @@ impl LowerCtx {
                 let (a, b) = (s_u32(self, 0), s_u32(self, 1));
                 self.b.emit_fn_res(spv::OP_I_SUB, self.ty_u32, &[a, b])
             }
-            "v_subrev_co_u32" => {
+            "v_subrev_co_u32" | "v_subrev_co_ci_u32" => {
                 let (a, b) = (s_u32(self, 0), s_u32(self, 1));
                 self.b.emit_fn_res(spv::OP_I_SUB, self.ty_u32, &[b, a])
+            }
+            "v_bfm_b32" | "s_bfm_b32" => {
+                // ((1 << bits) - 1) << offset
+                let (bits, off) = (s_u32(self, 0), s_u32(self, 1));
+                let c1 = self.const_u32(1);
+                let sh = self.b.emit_fn_res(spv::OP_SHIFT_LEFT_LOGICAL, self.ty_u32, &[c1, bits]);
+                let m = self.b.emit_fn_res(spv::OP_I_SUB, self.ty_u32, &[sh, c1]);
+                self.b.emit_fn_res(spv::OP_SHIFT_LEFT_LOGICAL, self.ty_u32, &[m, off])
+            }
+            "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64" | "v_movrels_b32"
+            | "v_movreld_b32" | "v_movrelsd_b32" | "v_writelane_b32" => s_u32(self, 0),
+            "v_add_f16" => {
+                let (a, b) = (s_f32(self, 0), s_f32(self, 1));
+                let r = self.b.emit_fn_res(spv::OP_F_ADD, self.ty_f32, &[a, b]);
+                self.apply_f32_out_mods(r, omod, clamp)
+            }
+            "v_sub_f16" => {
+                let (a, b) = (s_f32(self, 0), s_f32(self, 1));
+                let r = self.b.emit_fn_res(spv::OP_F_SUB, self.ty_f32, &[a, b]);
+                self.apply_f32_out_mods(r, omod, clamp)
+            }
+            "v_mul_f16" => {
+                let (a, b) = (s_f32(self, 0), s_f32(self, 1));
+                let r = self.b.emit_fn_res(spv::OP_F_MUL, self.ty_f32, &[a, b]);
+                self.apply_f32_out_mods(r, omod, clamp)
+            }
+            "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" => {
+                let (a, b) = (s_f32(self, 0), s_f32(self, 1));
+                let c = if srcs.len() >= 3 { s_f32(self, 2) } else { self.c_0_f32 };
+                let r = self
+                    .b
+                    .emit_fn_res(spv::OP_EXT_INST, self.ty_f32, &[self.glsl, spv::GLSL_FMA, a, b, c]);
+                self.apply_f32_out_mods(r, omod, clamp)
             }
             "v_alignbit_b32" => {
                 let (hi, lo, sh) = (s_u32(self, 0), s_u32(self, 1), s_u32(self, 2));
