@@ -97,6 +97,16 @@ pub(crate) fn wanted() -> bool {
 }
 
 /// What a title list keeps: the recording being written and the words of it
+/// Cached root binding for one root parameter slot, mirroring `draw::State`'s
+/// unified `Root` array so a `Table`, `View`, and `Constants` write to the same
+/// slot properly invalidate each other.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CachedRoot {
+    Table(u64),
+    View(u64),
+    Constants,
+}
+
 /// Per-list state-delta cache for [`Front`]: skips redundant state binds
 /// (pipeline, topology, stencil ref, depth bounds, root tables/views) anywhere
 /// on the same command list, not only when two identical calls are adjacent.
@@ -106,10 +116,8 @@ struct StateCache {
     topology: Option<u64>,
     stencil_ref: Option<u64>,
     depth_bounds: Option<(u64, u64)>,
-    compute_table: [Option<u64>; 32],
-    graphics_table: [Option<u64>; 32],
-    compute_view: [Option<u64>; 32],
-    graphics_view: [Option<u64>; 32],
+    compute_roots: [Option<CachedRoot>; 32],
+    graphics_roots: [Option<CachedRoot>; 32],
 }
 
 impl StateCache {
@@ -118,10 +126,18 @@ impl StateCache {
     }
 
     fn clear_roots(&mut self) {
-        self.compute_table = [None; 32];
-        self.graphics_table = [None; 32];
-        self.compute_view = [None; 32];
-        self.graphics_view = [None; 32];
+        self.compute_roots = [None; 32];
+        self.graphics_roots = [None; 32];
+    }
+
+    /// Invalidates a root slot written by a multi-word `COMPUTE_CONSTANTS` /
+    /// `GRAPHICS_CONSTANTS` call (`put_with`).
+    #[inline]
+    fn note_constants_blob(&mut self, compute: bool, slot: u64) {
+        let roots = if compute { &mut self.compute_roots } else { &mut self.graphics_roots };
+        if let Some(cell) = roots.get_mut(slot as usize) {
+            *cell = Some(CachedRoot::Constants);
+        }
     }
 
     /// Returns `true` if `(op, args)` is a redundant no-op given the current
@@ -152,39 +168,47 @@ impl StateCache {
             }
         } else if op == Plain::COMPUTE_TABLE as u64 {
             if let &[slot, handle] = args
-                && let Some(cell) = self.compute_table.get_mut(slot as usize)
+                && let Some(cell) = self.compute_roots.get_mut(slot as usize)
             {
-                if *cell == Some(handle) {
+                if *cell == Some(CachedRoot::Table(handle)) {
                     return true;
                 }
-                *cell = Some(handle);
+                *cell = Some(CachedRoot::Table(handle));
             }
         } else if op == Plain::GRAPHICS_TABLE as u64 {
             if let &[slot, handle] = args
-                && let Some(cell) = self.graphics_table.get_mut(slot as usize)
+                && let Some(cell) = self.graphics_roots.get_mut(slot as usize)
             {
-                if *cell == Some(handle) {
+                if *cell == Some(CachedRoot::Table(handle)) {
                     return true;
                 }
-                *cell = Some(handle);
+                *cell = Some(CachedRoot::Table(handle));
             }
         } else if op == Plain::COMPUTE_VIEW as u64 {
             if let &[slot, addr] = args
-                && let Some(cell) = self.compute_view.get_mut(slot as usize)
+                && let Some(cell) = self.compute_roots.get_mut(slot as usize)
             {
-                if *cell == Some(addr) {
+                if *cell == Some(CachedRoot::View(addr)) {
                     return true;
                 }
-                *cell = Some(addr);
+                *cell = Some(CachedRoot::View(addr));
             }
         } else if op == Plain::GRAPHICS_VIEW as u64 {
             if let &[slot, addr] = args
-                && let Some(cell) = self.graphics_view.get_mut(slot as usize)
+                && let Some(cell) = self.graphics_roots.get_mut(slot as usize)
             {
-                if *cell == Some(addr) {
+                if *cell == Some(CachedRoot::View(addr)) {
                     return true;
                 }
-                *cell = Some(addr);
+                *cell = Some(CachedRoot::View(addr));
+            }
+        } else if op == Plain::COMPUTE_CONSTANT as u64 {
+            if let &[slot, _, _] = args {
+                self.note_constants_blob(true, slot);
+            }
+        } else if op == Plain::GRAPHICS_CONSTANT as u64 {
+            if let &[slot, _, _] = args {
+                self.note_constants_blob(false, slot);
             }
         } else if op == Plain::SET_PIPELINE as u64 {
             if let &[p] = args {
@@ -321,6 +345,14 @@ impl Front {
         }
         if op == HEAPS || op == EXTERNAL {
             self.state.clear();
+        } else if op == COMPUTE_CONSTANTS {
+            if let Some(&slot) = args.first() {
+                self.state.note_constants_blob(true, slot);
+            }
+        } else if op == GRAPHICS_CONSTANTS {
+            if let Some(&slot) = args.first() {
+                self.state.note_constants_blob(false, slot);
+            }
         }
         let at = self.words.len();
         self.last = None;
@@ -1805,6 +1837,13 @@ mod tests {
         assert!(!cache.redundant(Plain::SET_PIPELINE as u64, &[0x200]));
         assert!(!cache.redundant(Plain::GRAPHICS_TABLE as u64, &[0, 0xaaa]));
         assert!(cache.redundant(Plain::GRAPHICS_TABLE as u64, &[0, 0xaaa]));
+        // Writing a View or Constants to the same slot invalidates the cached Table.
+        assert!(!cache.redundant(Plain::GRAPHICS_VIEW as u64, &[0, 0xbbb]));
+        assert!(!cache.redundant(Plain::GRAPHICS_TABLE as u64, &[0, 0xaaa]));
+        assert!(!cache.redundant(Plain::GRAPHICS_CONSTANT as u64, &[0, 1, 0]));
+        assert!(!cache.redundant(Plain::GRAPHICS_TABLE as u64, &[0, 0xaaa]));
+        cache.note_constants_blob(false, 0);
+        assert!(!cache.redundant(Plain::GRAPHICS_TABLE as u64, &[0, 0xaaa]));
         // CLEAR_STATE invalidates everything including pipeline and topology.
         assert!(!cache.redundant(Plain::CLEAR_STATE as u64, &[0]));
         assert!(!cache.redundant(Plain::SET_PIPELINE as u64, &[0x200]));
