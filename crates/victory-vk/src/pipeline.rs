@@ -37,7 +37,25 @@ impl ComputePipeline {
         entry_point: &str,
         push_constant_bytes: u32,
     ) -> Result<Self, VkError> {
-        Self::from_spirv_internal(ctx, spirv_words, entry_point, push_constant_bytes, false)
+        Self::from_spirv_internal(
+            ctx,
+            spirv_words,
+            entry_point,
+            push_constant_bytes,
+            false,
+            vk::PipelineCache::null(),
+        )
+    }
+
+    /// Compiles a SPIR-V compute pipeline using a shared persistent `VkPipelineCache`.
+    pub fn from_spirv_cached(
+        ctx: &VkContext,
+        spirv_words: &[u32],
+        entry_point: &str,
+        push_constant_bytes: u32,
+        cache: vk::PipelineCache,
+    ) -> Result<Self, VkError> {
+        Self::from_spirv_internal(ctx, spirv_words, entry_point, push_constant_bytes, false, cache)
     }
 
     /// Compiles a `SPV_KHR_ray_query` SPIR-V compute pipeline with a `VK_EXT_descriptor_buffer`
@@ -48,7 +66,14 @@ impl ComputePipeline {
         entry_point: &str,
         push_constant_bytes: u32,
     ) -> Result<Self, VkError> {
-        Self::from_spirv_internal(ctx, spirv_words, entry_point, push_constant_bytes, true)
+        Self::from_spirv_internal(
+            ctx,
+            spirv_words,
+            entry_point,
+            push_constant_bytes,
+            true,
+            vk::PipelineCache::null(),
+        )
     }
 
     fn from_spirv_internal(
@@ -57,6 +82,7 @@ impl ComputePipeline {
         entry_point: &str,
         push_constant_bytes: u32,
         with_tlas_desc_buf: bool,
+        cache: vk::PipelineCache,
     ) -> Result<Self, VkError> {
         let module_info = vk::ShaderModuleCreateInfo::default().code(spirv_words);
         let module = unsafe { ctx.device.create_shader_module(&module_info, None)? };
@@ -115,7 +141,7 @@ impl ComputePipeline {
 
         let result = unsafe {
             ctx.device
-                .create_compute_pipelines(vk::PipelineCache::null(), &create_info, None)
+                .create_compute_pipelines(cache, &create_info, None)
         };
         unsafe { ctx.device.destroy_shader_module(module, None) };
 

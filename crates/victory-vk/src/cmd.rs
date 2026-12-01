@@ -80,6 +80,7 @@ pub struct CommandRing {
     device: ash::Device,
     queue: vk::Queue,
     timeline_semaphore: vk::Semaphore,
+    owns_timeline: bool,
     slots: Vec<FrameSlot>,
     next_slot: usize,
     next_timeline: u64,
@@ -87,6 +88,31 @@ pub struct CommandRing {
 
 impl CommandRing {
     pub fn new(ctx: &VkContext, queue_family: u32, queue: vk::Queue, frames_in_flight: usize) -> Result<Self, VkError> {
+        Self::new_inner(ctx, queue_family, queue, frames_in_flight, ctx.timeline_semaphore, false)
+    }
+
+    pub fn new_with_own_timeline(
+        ctx: &VkContext,
+        queue_family: u32,
+        queue: vk::Queue,
+        frames_in_flight: usize,
+    ) -> Result<Self, VkError> {
+        let mut type_info = vk::SemaphoreTypeCreateInfo::default()
+            .semaphore_type(vk::SemaphoreType::TIMELINE)
+            .initial_value(0);
+        let sem_info = vk::SemaphoreCreateInfo::default().push_next(&mut type_info);
+        let sem = unsafe { ctx.device.create_semaphore(&sem_info, None)? };
+        Self::new_inner(ctx, queue_family, queue, frames_in_flight, sem, true)
+    }
+
+    fn new_inner(
+        ctx: &VkContext,
+        queue_family: u32,
+        queue: vk::Queue,
+        frames_in_flight: usize,
+        timeline_semaphore: vk::Semaphore,
+        owns_timeline: bool,
+    ) -> Result<Self, VkError> {
         let count = frames_in_flight.max(2);
         let mut slots = Vec::with_capacity(count);
         for _ in 0..count {
@@ -110,11 +136,22 @@ impl CommandRing {
         Ok(Self {
             device: ctx.device.clone(),
             queue,
-            timeline_semaphore: ctx.timeline_semaphore,
+            timeline_semaphore,
+            owns_timeline,
             slots,
             next_slot: 0,
             next_timeline: 1,
         })
+    }
+
+    pub fn wait(&self, value: u64, timeout_ns: u64) -> Result<(), VkError> {
+        let sems = [self.timeline_semaphore];
+        let vals = [value];
+        let wait = vk::SemaphoreWaitInfo::default()
+            .semaphores(&sems)
+            .values(&vals);
+        unsafe { self.device.wait_semaphores(&wait, timeout_ns)? };
+        Ok(())
     }
 
     /// Acquires the next slot in the ring, waits only if that specific slot is still in flight,
@@ -183,6 +220,9 @@ impl Drop for CommandRing {
             let _ = self.device.queue_wait_idle(self.queue);
             for slot in &self.slots {
                 self.device.destroy_command_pool(slot.pool, None);
+            }
+            if self.owns_timeline {
+                self.device.destroy_semaphore(self.timeline_semaphore, None);
             }
         }
     }

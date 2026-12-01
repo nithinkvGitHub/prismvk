@@ -8,11 +8,13 @@
 //! - `VK_EXT_descriptor_buffer` ReBAR descriptor heap (zero D3D12 heap sync).
 //! - `VK_KHR_dynamic_rendering` render targets + 64 KB sparse virtual texture pool.
 
+pub mod cache;
 pub mod cmd;
 pub mod desc;
 pub mod device;
 pub mod host;
 pub mod pipeline;
+pub mod profiler;
 pub mod rebar;
 pub mod render;
 pub mod rt;
@@ -21,11 +23,13 @@ pub mod swapchain;
 pub mod texture;
 pub mod translate;
 
+pub use cache::PipelineDiskCache;
 pub use cmd::{BarrierBatch, CommandRing};
 pub use desc::{DescriptorBufferHeap, DescriptorSizes};
 pub use device::{QueueFamilies, VkContext, VkError};
 pub use host::{ComputeDispatchJob, VkHost};
 pub use pipeline::ComputePipeline;
+pub use profiler::GpuProfiler;
 pub use rebar::{RebarAllocation, RebarArena};
 pub use render::{DynamicRenderTarget, GraphicsPipeline};
 pub use rt::AccelerationStructure;

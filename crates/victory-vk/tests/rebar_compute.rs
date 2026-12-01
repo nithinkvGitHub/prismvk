@@ -1405,7 +1405,7 @@ fn phase9_vk_host_cache_compute_spirv_and_execute_rebar_on_rtx5070() {
             None,
         )
         .expect("submit");
-    host.ctx.wait_timeline(done, u64::MAX).expect("wait");
+    host.wait(done).expect("wait");
 
     unsafe {
         let out = dst.as_slice::<f32>(count);

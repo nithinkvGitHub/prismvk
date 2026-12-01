@@ -8,6 +8,7 @@
 //! - Detiles Xbox `64KB_D` textures asynchronously on the GPU.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use ash::vk;
 use tracing::info;
@@ -16,10 +17,12 @@ use victory_spirv::{
     emit_detile_2d_u32_kernel,
 };
 
+use crate::cache::PipelineDiskCache;
 use crate::cmd::{BarrierBatch, CommandRing};
 use crate::desc::DescriptorBufferHeap;
 use crate::device::{VkContext, VkError};
 use crate::pipeline::{ComputePipeline, ComputePushArgs};
+use crate::profiler::GpuProfiler;
 use crate::render::GraphicsPipeline;
 use crate::rebar::{RebarAllocation, RebarArena};
 use crate::sparse::SparseTexturePool;
@@ -50,6 +53,9 @@ pub struct VkHost {
     guest_buffers: HashMap<u64, RebarAllocation>,
     pub swapchain: Option<VkSwapchain>,
     pub detile_64kb_d: ComputePipeline,
+    pub profiler: GpuProfiler,
+    pub disk_cache: PipelineDiskCache,
+    cache_path: Option<PathBuf>,
     pub compute_ring: CommandRing,
     pub gfx_ring: CommandRing,
     pub sparse_pool: SparseTexturePool,
@@ -70,15 +76,27 @@ impl VkHost {
             None
         };
         let sparse_pool = SparseTexturePool::new(&ctx, sparse_mb)?;
-        let gfx_ring = CommandRing::new(&ctx, ctx.queues.graphics, ctx.graphics_queue, 3)?;
-        let compute_ring = CommandRing::new(&ctx, ctx.queues.async_compute, ctx.compute_queue, 3)?;
+        let gfx_ring =
+            CommandRing::new_with_own_timeline(&ctx, ctx.queues.graphics, ctx.graphics_queue, 3)?;
+        let compute_ring = CommandRing::new_with_own_timeline(
+            &ctx,
+            ctx.queues.async_compute,
+            ctx.compute_queue,
+            3,
+        )?;
+
+        let cache_path = std::env::var_os("LOCALAPPDATA")
+            .map(|p| PathBuf::from(p).join("victory").join("cache").join("prismvk_runtime.vkcache"));
+        let disk_cache = PipelineDiskCache::load_or_create(&ctx, cache_path.as_deref())?;
+        let profiler = GpuProfiler::new(&ctx, 4)?;
 
         let detile_spv = emit_detile_2d_u32_kernel(&XBOX_64KB_D_32BPP_EQ, 7, 7, 16);
-        let detile_64kb_d = ComputePipeline::from_spirv(
+        let detile_64kb_d = ComputePipeline::from_spirv_cached(
             &ctx,
             &detile_spv,
             "main",
             std::mem::size_of::<DetilePushArgs>() as u32,
+            disk_cache.handle,
         )?;
 
         info!(
@@ -86,7 +104,8 @@ impl VkHost {
             rebar_mb,
             sparse_mb,
             desc_buffer = desc_heap.is_some(),
-            "VkHost ready (Vulkan 1.4 ReBAR + Async Compute + GPU Detiler)"
+            pipeline_cache = ?cache_path,
+            "VkHost ready (Vulkan 1.4 ReBAR + Async Compute + GPU Detiler + VkPipelineCache + GpuProfiler)"
         );
 
         Ok(Self {
@@ -96,12 +115,33 @@ impl VkHost {
             sparse_pool,
             gfx_ring,
             compute_ring,
+            disk_cache,
+            cache_path,
+            profiler,
             detile_64kb_d,
             swapchain: None,
             guest_buffers: HashMap::new(),
             compute_pipelines: HashMap::new(),
             graphics_pipelines: HashMap::new(),
         })
+    }
+
+    /// Saves the NVIDIA Blackwell `VkPipelineCache` to disk, returning the persisted byte count.
+    pub fn save_pipeline_cache(&self) -> Result<usize, VkError> {
+        match &self.cache_path {
+            Some(p) => self.disk_cache.save_to_disk(p),
+            None => Ok(0),
+        }
+    }
+
+    /// Returns `true` if `shader_hash` is already compiled as a native Vulkan compute pipeline.
+    pub fn has_compute_pipeline(&self, shader_hash: u64) -> bool {
+        self.compute_pipelines.contains_key(&shader_hash)
+    }
+
+    /// Returns the disk path of the persistent `VkPipelineCache`, if configured.
+    pub fn pipeline_cache_path(&self) -> Option<&Path> {
+        self.cache_path.as_deref()
     }
 
     /// Attaches a Win32 `VK_KHR_swapchain` (`HWND`) to this `VkHost` for direct Vulkan presentation.
@@ -176,11 +216,12 @@ impl VkHost {
         if self.compute_pipelines.contains_key(&shader_hash) {
             return Ok(false);
         }
-        let pipe = ComputePipeline::from_spirv(
+        let pipe = ComputePipeline::from_spirv_cached(
             &self.ctx,
             spirv,
             "main",
             std::mem::size_of::<ComputePushArgs>() as u32,
+            self.disk_cache.handle,
         )?;
         self.compute_pipelines.insert(shader_hash, pipe);
         Ok(true)
@@ -327,7 +368,7 @@ impl VkHost {
     }
 
     pub fn wait(&self, timeline_val: u64) -> Result<(), VkError> {
-        self.ctx.wait_timeline(timeline_val, u64::MAX)
+        self.compute_ring.wait(timeline_val, u64::MAX)
     }
 
     /// Detiles an Xbox `64KB_D` 32bpp (`width × height`) texture directly on the RTX 5070

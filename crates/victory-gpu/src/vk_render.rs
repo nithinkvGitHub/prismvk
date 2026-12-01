@@ -235,11 +235,26 @@ pub fn on_frame_present(hwnd: isize, width: u32, height: u32) {
                 "vk_render phase 9.3 live Vulkan frame bridge"
             );
         }
+        let should_save_cache = s.frames_presented % 240 == 0 && s.vk_pipes_ok > 0;
+        let need_sc = !s.swapchain_attached && hwnd != 0 && width > 0 && height > 0;
         s.stream = VkCommandStream::new();
-        !s.swapchain_attached && hwnd != 0 && width > 0 && height > 0
+        (need_sc, should_save_cache)
     };
 
-    if need_swapchain {
+    if need_swapchain.1 {
+        if let Some(lock) = crate::vk_bridge::ensure_vk_host() {
+            let host = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Ok(bytes) = host.save_pipeline_cache() {
+                info!(
+                    cache_kb = bytes / 1024,
+                    compiled_cs = host.compiled_pipeline_count(),
+                    "PrismVK runtime VkPipelineCache persisted to disk"
+                );
+            }
+        }
+    }
+
+    if need_swapchain.0 {
         let attached = if let Some(lock) = crate::vk_bridge::ensure_vk_host() {
             let mut host = lock.lock().unwrap_or_else(|e| e.into_inner());
             unsafe {
