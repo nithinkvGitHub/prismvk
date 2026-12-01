@@ -142,10 +142,17 @@ const SETTINGS: &[(&str, &str)] = &[
     // Cap per-frame synchronous pipeline wait to 24 ms (was 500 ms) so newly encountered
     // water/splash shaders compile asynchronously instead of stalling to 2-3 FPS.
     ("VICTORY_PIPELINE_WAIT_MS", "24"),
-    // Keep showing the previous same-format texture while a replacement uploads
-    // (mode 1 prevents checked's ~600/sec face/light neutral flashes without mode 2's
-    // cross-format reflection/glass corruption).
-    ("VICTORY_KEEP_SHOWN", "1"),
+    // Keep showing the previous same-dimension texture while a replacement uploads
+    // (mode 2 covers format/mip/LOD rewrites too, eliminating the 123k neutral flashes
+    // that caused car headlights/taillights and road vehicles to blink).
+    ("VICTORY_KEEP_SHOWN", "2"),
+    // Verified Tier-1 RTX 5070 CPU/GPU speedups:
+    // - GPU_DETILE=1: offloads 4KB_S + 64KB_D texture detiling (~8.8 MB/frame) to GPU compute.
+    // - CARD_STEPS_JOIN=4096: coalesces adjacent constant-buffer fills into single copies.
+    // - LAND_SKIP=1: skips re-fetching GPU readback pieces already held by an earlier fetch.
+    ("VICTORY_GPU_DETILE", "1"),
+    ("VICTORY_CARD_STEPS_JOIN", "4096"),
+    ("VICTORY_LAND_SKIP", "1"),
     // Disable 5s VirtualQuery walk over 103k regions (770-893 ms kernel VAD lock stalls).
     ("VICTORY_PROCESS_MEMORY", "0"),
     ("VICTORY_SAMPLED_MARKS", "1"),
