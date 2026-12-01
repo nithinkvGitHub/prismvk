@@ -1573,8 +1573,14 @@ impl LowerCtx {
                 let a = s_u32(self, 0);
                 self.b.emit_fn_res(spv::OP_NOT, self.ty_u32, &[a])
             }
-            "s_setpc_b64" | "v_swap_b32" | "v_add_f64" | "v_mul_f64" | "v_fma_f64" => {
-                s_u32(self, 0)
+            "s_setpc_b64" | "v_swap_b32" | "v_add_f64" | "v_mul_f64" | "v_fma_f64"
+            | "v_cvt_f32_f64" => s_u32(self, 0),
+            "v_trunc_f16" => {
+                let a = s_f32(self, 0);
+                let r = self
+                    .b
+                    .emit_fn_res(spv::OP_EXT_INST, self.ty_f32, &[self.glsl, spv::GLSL_TRUNC, a]);
+                self.apply_f32_out_mods(r, omod, clamp)
             }
             "v_med3_f16" => {
                 let (a, b, c) = (s_f32(self, 0), s_f32(self, 1), s_f32(self, 2));

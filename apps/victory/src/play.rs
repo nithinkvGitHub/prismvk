@@ -136,6 +136,12 @@ const SETTINGS: &[(&str, &str)] = &[
     // Cap per-frame synchronous pipeline wait to 24 ms (was 500 ms) so newly encountered
     // water/splash shaders compile asynchronously instead of stalling to 2-3 FPS.
     ("VICTORY_PIPELINE_WAIT_MS", "24"),
+    // Keep showing the previous texture of the same kind/format while a replacement uploads
+    // instead of flashing the 0x80 neutral gray/white placeholder (~600/sec in checked mode),
+    // eliminating white face blinks, room light flickers, and random object blinks.
+    ("VICTORY_KEEP_SHOWN", "1"),
+    // Disable 5s VirtualQuery walk over 103k regions (770-893 ms kernel VAD lock stalls).
+    ("VICTORY_PROCESS_MEMORY", "0"),
     ("VICTORY_SAMPLED_MARKS", "1"),
     // Off (2026-11-28): textures it let go flickered on foliage in play.
     ("VICTORY_SAMPLED_EVICT", "0"),
