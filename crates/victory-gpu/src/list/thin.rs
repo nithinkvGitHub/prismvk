@@ -97,6 +97,112 @@ pub(crate) fn wanted() -> bool {
 }
 
 /// What a title list keeps: the recording being written and the words of it
+/// Per-list state-delta cache for [`Front`]: skips redundant state binds
+/// (pipeline, topology, stencil ref, depth bounds, root tables/views) anywhere
+/// on the same command list, not only when two identical calls are adjacent.
+#[derive(Default)]
+struct StateCache {
+    pipeline: Option<u64>,
+    topology: Option<u64>,
+    stencil_ref: Option<u64>,
+    depth_bounds: Option<(u64, u64)>,
+    compute_table: [Option<u64>; 32],
+    graphics_table: [Option<u64>; 32],
+    compute_view: [Option<u64>; 32],
+    graphics_view: [Option<u64>; 32],
+}
+
+impl StateCache {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn clear_roots(&mut self) {
+        self.compute_table = [None; 32];
+        self.graphics_table = [None; 32];
+        self.compute_view = [None; 32];
+        self.graphics_view = [None; 32];
+    }
+
+    /// Returns `true` if `(op, args)` is a redundant no-op given the current
+    /// cached state on this command list; otherwise updates the cache and
+    /// returns `false`.
+    #[inline]
+    fn redundant(&mut self, op: u64, args: &[u64]) -> bool {
+        if op == Plain::TOPOLOGY as u64 {
+            if let &[v] = args {
+                if self.topology == Some(v) {
+                    return true;
+                }
+                self.topology = Some(v);
+            }
+        } else if op == Plain::STENCIL_REF as u64 {
+            if let &[v] = args {
+                if self.stencil_ref == Some(v) {
+                    return true;
+                }
+                self.stencil_ref = Some(v);
+            }
+        } else if op == Plain::DEPTH_BOUNDS as u64 {
+            if let &[min, max] = args {
+                if self.depth_bounds == Some((min, max)) {
+                    return true;
+                }
+                self.depth_bounds = Some((min, max));
+            }
+        } else if op == Plain::COMPUTE_TABLE as u64 {
+            if let &[slot, handle] = args
+                && let Some(cell) = self.compute_table.get_mut(slot as usize)
+            {
+                if *cell == Some(handle) {
+                    return true;
+                }
+                *cell = Some(handle);
+            }
+        } else if op == Plain::GRAPHICS_TABLE as u64 {
+            if let &[slot, handle] = args
+                && let Some(cell) = self.graphics_table.get_mut(slot as usize)
+            {
+                if *cell == Some(handle) {
+                    return true;
+                }
+                *cell = Some(handle);
+            }
+        } else if op == Plain::COMPUTE_VIEW as u64 {
+            if let &[slot, addr] = args
+                && let Some(cell) = self.compute_view.get_mut(slot as usize)
+            {
+                if *cell == Some(addr) {
+                    return true;
+                }
+                *cell = Some(addr);
+            }
+        } else if op == Plain::GRAPHICS_VIEW as u64 {
+            if let &[slot, addr] = args
+                && let Some(cell) = self.graphics_view.get_mut(slot as usize)
+            {
+                if *cell == Some(addr) {
+                    return true;
+                }
+                *cell = Some(addr);
+            }
+        } else if op == Plain::SET_PIPELINE as u64 {
+            if let &[p] = args {
+                if self.pipeline == Some(p) {
+                    return true;
+                }
+                self.pipeline = Some(p);
+                // Xbox PSOs may carry an embedded root signature: clear cached
+                // root bindings on a pipeline change so no slot can go stale.
+                self.clear_roots();
+            }
+        } else if op == Plain::CLEAR_STATE as u64 || op == RESET || op == EXTERNAL {
+            self.clear();
+        }
+        false
+    }
+}
+
 /// not handed over yet.
 #[derive(Default)]
 pub(super) struct Front {
@@ -108,6 +214,8 @@ pub(super) struct Front {
     here: bool,
     /// Where in `words` the call [`Self::put`] wrote last begins.
     last: Option<usize>,
+    /// Per-list state-delta cache for skipping redundant state binds.
+    state: StateCache,
 }
 
 impl Drop for Front {
@@ -127,6 +235,7 @@ impl Front {
         }
         self.words.clear();
         self.last = None;
+        self.state.clear();
     }
 
     /// Begins a recording, with `pipeline` bound.
@@ -191,7 +300,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
-        if coalesce() && repeats(&self.words, self.last, op, args) {
+        if coalesce() && (self.state.redundant(op, args) || repeats(&self.words, self.last, op, args)) {
             REPEATS.fetch_add(1, Relaxed);
             return;
         }
@@ -209,6 +318,9 @@ impl Front {
     fn put_with(&mut self, op: u64, args: &[u64], blobs: &[&[u8]]) {
         if self.closed || self.recording.is_none() {
             return;
+        }
+        if op == HEAPS || op == EXTERNAL {
+            self.state.clear();
         }
         let at = self.words.len();
         self.last = None;
@@ -599,11 +711,11 @@ impl Word for f32 {
     }
 }
 
-/// Whether a state call written again right after itself is left out of the
-/// stream (`VICTORY_THIN_COALESCE=1`, off by default).
+/// Whether redundant state calls on a command list are left out of the
+/// stream (`VICTORY_THIN_COALESCE=0` disables it; on by default).
 fn coalesce() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_COALESCE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_COALESCE").is_none_or(|v| v != "0"))
 }
 
 /// Calls left out as repeats since the last line of the log.
@@ -1676,5 +1788,26 @@ mod tests {
         std::hint::black_box(&mut slot)[1] = 99;
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
+    }
+
+    #[test]
+    fn state_cache_deduplicates_non_adjacent_binds_and_invalidates_on_pso_switch() {
+        let mut cache = StateCache::default();
+        assert!(!cache.redundant(Plain::SET_PIPELINE as u64, &[0x100]));
+        assert!(!cache.redundant(Plain::TOPOLOGY as u64, &[4]));
+        assert!(!cache.redundant(Plain::GRAPHICS_TABLE as u64, &[0, 0xaaa]));
+        assert!(!cache.redundant(Plain::GRAPHICS_TABLE as u64, &[1, 0xbbb]));
+        // Non-adjacent redundant binds are skipped.
+        assert!(cache.redundant(Plain::TOPOLOGY as u64, &[4]));
+        assert!(cache.redundant(Plain::GRAPHICS_TABLE as u64, &[0, 0xaaa]));
+        assert!(cache.redundant(Plain::SET_PIPELINE as u64, &[0x100]));
+        // Switching pipeline invalidates cached root tables/views.
+        assert!(!cache.redundant(Plain::SET_PIPELINE as u64, &[0x200]));
+        assert!(!cache.redundant(Plain::GRAPHICS_TABLE as u64, &[0, 0xaaa]));
+        assert!(cache.redundant(Plain::GRAPHICS_TABLE as u64, &[0, 0xaaa]));
+        // CLEAR_STATE invalidates everything including pipeline and topology.
+        assert!(!cache.redundant(Plain::CLEAR_STATE as u64, &[0]));
+        assert!(!cache.redundant(Plain::SET_PIPELINE as u64, &[0x200]));
+        assert!(!cache.redundant(Plain::TOPOLOGY as u64, &[4]));
     }
 }

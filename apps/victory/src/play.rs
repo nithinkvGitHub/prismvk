@@ -166,6 +166,11 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_STORE_BESIDE", "1"),
     ("VICTORY_GUARD_HOT", "50"),
     ("VICTORY_WAIT_SPIN", "250"),
+    // Wall-breaker CPU & GPU command batching:
+    // - WIDE_CHUNK=8: cuts cross-core atomic contention on scoped_rem by 8x during parallel refreshes.
+    // - INDIRECT_MERGE=1: coalesces adjacent ExecuteIndirect calls with matching state.
+    ("VICTORY_WIDE_CHUNK", "8"),
+    ("VICTORY_INDIRECT_MERGE", "1"),
 ];
 
 /// Settings a start keeps from its surroundings; every other

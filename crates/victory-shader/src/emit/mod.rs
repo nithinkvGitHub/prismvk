@@ -547,12 +547,15 @@ pub fn host_float() -> u32 {
     static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *BITS.get_or_init(|| {
         let value = std::env::var("VICTORY_HOST_FLOAT").ok();
-        parse_set(value.as_deref(), HOST_FLOAT_DEFAULT, HOST_FLOAT_ALL)
+        parse_set(value.as_deref(), HOST_FLOAT_DEFAULT, HOST_FLOAT_EXTENDED)
     })
 }
 
-/// What [`host_float`] may hold.
+/// What [`host_float`] enables by default (bit-exact on NVIDIA).
 pub const HOST_FLOAT_ALL: u32 = rdna::MAX_MIN | rdna::LEGACY | rdna::MED3 | rdna::ZERO_SIGN;
+/// Extended NVIDIA fast-math bits (`VICTORY_HOST_FLOAT=127` / `0x7f`): adds `LEGACY_PLAIN`
+/// (1-op `fmul`) and `TRIG_PLAIN` (3-op native `sin`/`cos`) to cut VGPR spills on Blackwell/Ada.
+pub const HOST_FLOAT_EXTENDED: u32 = HOST_FLOAT_ALL | rdna::LEGACY_PLAIN | rdna::TRIG_PLAIN;
 /// [`host_float`] when unset.
 pub const HOST_FLOAT_DEFAULT: u32 = HOST_FLOAT_ALL;
 
