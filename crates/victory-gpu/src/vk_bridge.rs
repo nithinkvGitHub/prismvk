@@ -50,22 +50,25 @@ struct AuditState {
     blocking_opcodes: HashMap<String, usize>,
 }
 
-/// Returns `true` when either `VICTORY_BACKEND=vk` or `VICTORY_SPIRV_AUDIT=1` is set.
+/// Returns `true` when `VICTORY_BACKEND=vk`, `VICTORY_BACKEND=vk_render`, or
+/// `VICTORY_SPIRV_AUDIT=1` is set.
 #[inline]
 pub fn is_active() -> bool {
     *AUDIT_ENABLED.get_or_init(|| {
         victory_vk::backend_selected()
+            || crate::vk_render::is_vk_render_enabled()
             || std::env::var("VICTORY_SPIRV_AUDIT")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false)
     })
 }
 
-/// Lazily initializes the global `VkHost` singleton on the RTX 5070 when `VICTORY_BACKEND=vk`.
+/// Lazily initializes the global `VkHost` singleton on the RTX 5070 when `VICTORY_BACKEND=vk`
+/// or `VICTORY_BACKEND=vk_render`.
 pub fn ensure_vk_host() -> Option<&'static Mutex<VkHost>> {
     VK_HOST
         .get_or_init(|| {
-            if !victory_vk::backend_selected() {
+            if !victory_vk::backend_selected() && !crate::vk_render::is_vk_render_enabled() {
                 return None;
             }
             match VkHost::new(32, 16) {
@@ -123,14 +126,30 @@ pub fn audit_xbox_shader_container(container_bytes: &[u8]) {
         match res {
             Ok(words) => {
                 st.compiled_ok += 1;
-                match np.stage {
-                    HwStage::Ps => st.ok_ps += 1,
-                    HwStage::Vs => st.ok_vs += 1,
-                    HwStage::Ms => st.ok_ms += 1,
-                    _ => st.ok_cs += 1,
-                }
+                let stage_name = match np.stage {
+                    HwStage::Ps => {
+                        st.ok_ps += 1;
+                        "ps"
+                    }
+                    HwStage::Vs => {
+                        st.ok_vs += 1;
+                        "vs"
+                    }
+                    HwStage::Ms => {
+                        st.ok_ms += 1;
+                        "ms"
+                    }
+                    _ => {
+                        st.ok_cs += 1;
+                        "cs"
+                    }
+                };
                 st.total_spirv_words += words.len();
                 st.total_compile_us += t0.elapsed().as_micros() as u64;
+                if crate::vk_render::is_vk_render_enabled() {
+                    let hash = st.programs_seen as u64;
+                    crate::vk_render::cache_spirv_shader(hash, stage_name, words);
+                }
             }
             Err(SpirvError::UnsupportedInst(op)) => {
                 *st.blocking_opcodes.entry(op).or_insert(0) += 1;

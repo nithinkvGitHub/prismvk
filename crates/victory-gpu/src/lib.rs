@@ -34,6 +34,7 @@ pub mod screenshot;
 mod compose;
 pub mod console;
 pub mod vk_bridge;
+pub mod vk_render;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 

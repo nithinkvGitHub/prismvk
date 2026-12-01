@@ -127,14 +127,13 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_PIPELINE_BOOK", "1"),
     // Memory stack (skornuta): texture slots left unused are given back, old command allocators
     // are taken anew, small buffers share card memory (off since .8; on again 2026-11-28)
-    // On with 30-60s long-idle window (resource.rs): reclaims textures from neighborhoods
-    // driven past a minute ago to prevent >100% VRAM WDDM MakeResident freezes (548 ms stalls)
-    // and UI black blocks, without evicting active vegetation/bushes.
-    // High/low thresholds raised to 94%/88% (and soft cap 6144 MB) so 12 GB GPUs don't thrash
-    // active tree/bush/shadow textures at 85% VRAM.
-    ("VICTORY_SLOT_EVICT", "1"),
-    ("VICTORY_SLOT_EVICT_PERCENT", "94"),
-    ("VICTORY_SLOT_EVICT_LOW_PERCENT", "88"),
+    // Off: slot_evict yanked live road/tree/object textures every 5-6s when VRAM neared
+    // the texture room line, causing periodic object blinks (TEXTURE_POOL + SMALL_WHEN_FULL
+    // already manage VRAM cleanly without revoking live descriptor slots).
+    ("VICTORY_SLOT_EVICT", "0"),
+    // Cap per-frame synchronous pipeline wait to 24 ms (was 500 ms) so newly encountered
+    // water/splash shaders compile asynchronously instead of stalling to 2-3 FPS.
+    ("VICTORY_PIPELINE_WAIT_MS", "24"),
     ("VICTORY_SAMPLED_MARKS", "1"),
     // Off (2026-11-28): textures it let go flickered on foliage in play.
     ("VICTORY_SAMPLED_EVICT", "0"),
