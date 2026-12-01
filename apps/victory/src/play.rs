@@ -86,10 +86,9 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_TEXTURE_POOL", "1"),
     ("VICTORY_RIPE_BLOCKS", "0"),
     ("VICTORY_TEXTURE_NO_WAIT", "1"),
-    // Smooth frame pacing (foxhound v0.8.2): disable texture catch-up bursts and cap staging at 16 ms
-    // to eliminate 110-170 ms p99 stutter spikes during streaming.
-    ("VICTORY_TEXTURE_CATCHUP", "0"),
-    ("VICTORY_TEXTURE_STAGE_MS", "16"),
+    // Keep texture streaming caught up during fast driving so vegetation/world textures don't stall in the queue.
+    ("VICTORY_TEXTURE_CATCHUP", "1"),
+    ("VICTORY_TEXTURE_STAGE_MS", "24"),
     // Off again (2026-11-28) while foliage flickers in play: was "auto".
     ("VICTORY_LEVELS_ON_DEMAND", "0"),
     // Off while foliage flickers in the combined build (#1006 with wave 1, 2026-11-28).
@@ -128,10 +127,9 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_PIPELINE_BOOK", "1"),
     // Memory stack (skornuta): texture slots left unused are given back, old command allocators
     // are taken anew, small buffers share card memory (off since .8; on again 2026-11-28)
-    ("VICTORY_SLOT_EVICT", "1"),
-    // Off: VICTORY_SAMPLED_EVICT=0 never consumes these marks, and leaving SAMPLED_MARKS=1
-    // injects a global InterlockedOr UAV atomic (u251) into every texture fetch in every shader.
-    ("VICTORY_SAMPLED_MARKS", "0"),
+    // Off (matches foxhound): SLOT_EVICT=1 evicted 48k+ texture slots (820 within 2s), blinking vegetation/bushes.
+    ("VICTORY_SLOT_EVICT", "0"),
+    ("VICTORY_SAMPLED_MARKS", "1"),
     // Off (2026-11-28): textures it let go flickered on foliage in play.
     ("VICTORY_SAMPLED_EVICT", "0"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
@@ -140,11 +138,8 @@ const SETTINGS: &[(&str, &str)] = &[
     // DLAA, every run recorded and checked frame by frame): 15.7 fps without
     // it, 17.4-18.4 with it (stack9), dips 12.7-15.7 instead of 8.8-10.
     ("VICTORY_CARD_ALL", "1"),
-    // Off: folding UAV barriers can drop culling->foliage sync and cause vegetation/bush blinking.
-    ("VICTORY_UAV_FOLD", "0"),
-    // NVIDIA Blackwell/Ada fast-math tier (103 = MAX_MIN | LEGACY | MED3 | TRIG_PLAIN | ZERO_SIGN):
-    // native FMax/FMin/med3/legacy-mul plus 3-op native sin/cos instead of 9-op software emulation.
-    ("VICTORY_HOST_FLOAT", "103"),
+    // On: worth 15-20 ms/frame of GPU time on RTX 5070 (64-70 ms off -> 45-50 ms on).
+    ("VICTORY_UAV_FOLD", "1"),
     ("VICTORY_WAIT_SHARE", "1"),
     ("VICTORY_QUIET_WAITS", "1"),
     ("VICTORY_COMPILE_MEMORY", "0"),
