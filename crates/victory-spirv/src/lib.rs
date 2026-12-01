@@ -7,6 +7,7 @@
 //! - Applies `Restrict` and `NonWritable` decorations so NVIDIA's `ptxas` keeps L1
 //!   cache hot instead of emitting conservative memory barriers.
 
+pub mod detile;
 pub mod lower;
 pub mod spv;
 
@@ -20,5 +21,8 @@ pub enum SpirvError {
     InvalidIr(&'static str),
 }
 
+pub use detile::{
+    DetilePushArgs, XBOX_64KB_D_32BPP_EQ, emit_detile_2d_u32_kernel, swizzle_offset_bytes_cpu,
+};
 pub use lower::{ComputeKernelConfig, compile_rdna2_compute, emit_rebar_fma_benchmark_kernel};
 pub use spv::ModuleBuilder;

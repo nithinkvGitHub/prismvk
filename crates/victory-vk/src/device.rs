@@ -93,7 +93,13 @@ impl VkContext {
             .engine_version(vk::make_api_version(0, 0, 1, 0))
             .api_version(vk::API_VERSION_1_3);
 
-        let create_info = vk::InstanceCreateInfo::default().application_info(&app_info);
+        let instance_exts = [
+            ash::khr::surface::NAME.as_ptr(),
+            ash::khr::win32_surface::NAME.as_ptr(),
+        ];
+        let create_info = vk::InstanceCreateInfo::default()
+            .application_info(&app_info)
+            .enabled_extension_names(&instance_exts);
         let instance = unsafe { entry.create_instance(&create_info, None)? };
 
         let physical_devices = unsafe { instance.enumerate_physical_devices()? };
@@ -243,11 +249,17 @@ impl VkContext {
             .sparse_binding(true)
             .sparse_residency_image2_d(true);
 
-        let mut enabled_exts: Vec<*const i8> = Vec::new();
+        let mut enabled_exts: Vec<*const i8> = vec![ash::khr::swapchain::NAME.as_ptr()];
         let mut desc_buf_features =
             vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default().descriptor_buffer(true);
+        let mut mesh_features = vk::PhysicalDeviceMeshShaderFeaturesEXT::default()
+            .mesh_shader(true)
+            .task_shader(true);
         if caps.has_descriptor_buffer {
             enabled_exts.push(ash::ext::descriptor_buffer::NAME.as_ptr());
+        }
+        if caps.has_mesh_shader {
+            enabled_exts.push(ash::ext::mesh_shader::NAME.as_ptr());
         }
 
         let mut device_create = vk::DeviceCreateInfo::default()
@@ -258,6 +270,9 @@ impl VkContext {
             .push_next(&mut features13);
         if caps.has_descriptor_buffer {
             device_create = device_create.push_next(&mut desc_buf_features);
+        }
+        if caps.has_mesh_shader {
+            device_create = device_create.push_next(&mut mesh_features);
         }
 
         let device = unsafe { instance.create_device(physical_device, &device_create, None)? };

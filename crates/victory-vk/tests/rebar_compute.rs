@@ -4,7 +4,8 @@ use std::time::Instant;
 
 use ash::vk;
 use victory_spirv::{
-    ComputeKernelConfig, compile_rdna2_compute, emit_rebar_fma_benchmark_kernel,
+    ComputeKernelConfig, DetilePushArgs, XBOX_64KB_D_32BPP_EQ, compile_rdna2_compute,
+    emit_detile_2d_u32_kernel, emit_rebar_fma_benchmark_kernel, swizzle_offset_bytes_cpu,
 };
 use victory_vk::pipeline::ComputePushArgs;
 use victory_vk::{
@@ -471,4 +472,87 @@ fn vk_khr_dynamic_rendering_clear_and_readback_on_rtx5070() {
         assert_eq!(px[3], 255);
     }
     println!("VK_KHR_dynamic_rendering clear + Synchronization2 + ReBAR readback PASS!");
+}
+
+#[test]
+fn gpu_async_compute_detile_64kb_d_4k_texture_on_rtx5070() {
+    let ctx = VkContext::new("victory-vk-detile-test").expect("Vulkan 1.4 context");
+    // 4096x4096 RGBA8 = 64 MiB swizzled + 64 MiB linear = 128 MiB ReBAR VRAM.
+    let width = 4096u32;
+    let height = 4096u32;
+    let texels = (width * height) as usize;
+    let bytes = (texels * 4) as u64;
+    let tiles_per_row = width / 128; // 64KB_D 32bpp tile is 128x128 texels
+
+    let arena = RebarArena::new(&ctx, bytes * 2 + 4096).expect("128 MiB ReBAR arena");
+    let mut swizzled = arena.alloc(bytes, 4096).expect("swizzled alloc");
+    let linear = arena.alloc(bytes, 4096).expect("linear alloc");
+
+    // Seed sample coordinates across multiple 64 KB tiles using the exact CPU swizzle equation.
+    let sample_coords = [
+        (0u32, 0u32),
+        (1, 0),
+        (0, 1),
+        (13, 29),
+        (127, 127),
+        (128, 0),
+        (513, 777),
+        (2047, 1025),
+        (4095, 4095),
+    ];
+    unsafe {
+        let src = swizzled.as_slice_mut::<u32>(texels);
+        for &(x, y) in &sample_coords {
+            let off_bytes = swizzle_offset_bytes_cpu(
+                x,
+                y,
+                tiles_per_row,
+                7,  // 128 = 2^7
+                7,  // 128 = 2^7
+                16, // 64 KiB = 2^16
+                &XBOX_64KB_D_32BPP_EQ,
+            );
+            let marker = (y << 16) | x | 0xA000_0000;
+            src[(off_bytes / 4) as usize] = marker;
+        }
+    }
+
+    let spirv = emit_detile_2d_u32_kernel(&XBOX_64KB_D_32BPP_EQ, 7, 7, 16);
+    let pipe = ComputePipeline::from_spirv(
+        &ctx,
+        &spirv,
+        "main",
+        std::mem::size_of::<DetilePushArgs>() as u32,
+    )
+    .expect("compile GPU detile SPIR-V pipeline");
+
+    let mut ring = CommandRing::new(&ctx, ctx.queues.async_compute, ctx.compute_queue, 2).expect("ring");
+
+    let t0 = Instant::now();
+    let cmd = ring.begin().expect("begin");
+    let args = DetilePushArgs {
+        src_va: swizzled.gpu_va,
+        dst_va: linear.gpu_va,
+        width,
+        height,
+        tiles_per_row,
+        _pad: 0,
+    };
+    pipe.record_dispatch(cmd, &args, width / 16, height / 16, 1);
+    let mut barriers = BarrierBatch::new();
+    barriers.push_compute_to_host_barrier();
+    barriers.flush(&ctx.device, cmd);
+    let done = ring.submit(None).expect("submit");
+    ctx.wait_timeline(done, u64::MAX).expect("wait");
+    let elapsed_us = t0.elapsed().as_micros();
+
+    unsafe {
+        let dst = linear.as_slice::<u32>(texels);
+        for &(x, y) in &sample_coords {
+            let expected = (y << 16) | x | 0xA000_0000;
+            let got = dst[(y * width + x) as usize];
+            assert_eq!(got, expected, "64KB_D GPU detile mismatch at ({x}, {y})");
+        }
+    }
+    println!("GPU Async-Compute 4K (4096x4096, 64 MiB) 64KB_D Detile on RTX 5070: {elapsed_us} us (bit-exact PASS!)");
 }
