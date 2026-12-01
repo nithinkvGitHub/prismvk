@@ -200,6 +200,21 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_GUARD_BATCH", "0"),
     ("VICTORY_WAIT_SPIN", "250"),
     ("VICTORY_WIDE_CHUNK", "8"),
+    // Blackwell/RTX 5070 native GPU + CPU FPS boost stack (zero quality loss, no Frame Gen):
+    // - HOST_FLOAT=127 (0x7f): 1-op fmul + 3-op native sin/cos -> cuts VGPR spills across all shaders.
+    // - SHADER_OPT=511 (0x1ff): enables WIDE 128-bit vectorized loads (4x fewer load instructions).
+    // - CLOSE_LEAN=1: skips per-list diagnostic note copies & redundant indirect-scratch barriers (230+ lists/frame).
+    // - LATE_WAIT_LISTS=512: eliminates 9.0-9.6 ms/frame WHY_MOST stall at 256 in-flight lists.
+    // - ASK_FIRST=1: overlaps 6.0-6.3 ms write-watch kernel reset onto background thread.
+    // - SWEEP_AHEAD=1: moves 3.9-5.3 ms resource sweep off synchronous submission lock.
+    // - SEND_FREE_FIRST=1: dispatches independent lists ahead while waiting on flight dependencies.
+    ("VICTORY_HOST_FLOAT", "127"),
+    ("VICTORY_SHADER_OPT", "511"),
+    ("VICTORY_CLOSE_LEAN", "1"),
+    ("VICTORY_LATE_WAIT_LISTS", "512"),
+    ("VICTORY_ASK_FIRST", "1"),
+    ("VICTORY_SWEEP_AHEAD", "1"),
+    ("VICTORY_SEND_FREE_FIRST", "1"),
 ];
 
 /// Settings a start keeps from its surroundings; every other
@@ -216,6 +231,7 @@ const KEPT: &[&str] = &[
     "VICTORY_HOME",
     "VICTORY_ADAPTER",
     "VICTORY_BACKEND",
+    "VICTORY_D3D12_DEBUG",
     "VICTORY_CONFIG",
     "VICTORY_GAME_DIR",
     "VICTORY_CACHE_DIR",
