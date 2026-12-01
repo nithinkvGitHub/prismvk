@@ -40,6 +40,8 @@ pub struct CachedSpirvShader {
 pub struct VkRenderSession {
     pub stream: VkCommandStream,
     pub spirv_cache: HashMap<u64, CachedSpirvShader>,
+    pub vk_pipes_ok: u64,
+    pub vk_pipes_err: u64,
     pub frames_presented: u64,
     pub total_dispatches: u64,
     pub total_mesh_dispatches: u64,
@@ -52,6 +54,8 @@ impl Default for VkRenderSession {
         Self {
             stream: VkCommandStream::new(),
             spirv_cache: HashMap::new(),
+            vk_pipes_ok: 0,
+            vk_pipes_err: 0,
             frames_presented: 0,
             total_dispatches: 0,
             total_mesh_dispatches: 0,
@@ -66,10 +70,30 @@ fn session() -> &'static Mutex<VkRenderSession> {
 }
 
 /// Stores a freshly compiled SPIR-V 1.5 shader module in the live `VkRenderSession` cache
-/// when `VICTORY_BACKEND=vk_render` is active.
+/// and, for Compute shaders under `VICTORY_BACKEND=vk_render`, compiles a live RTX 5070
+/// `VkPipeline` via `VkHost::cache_compute_spirv` (`vkCreateComputePipelines`).
 pub fn cache_spirv_shader(hash: u64, stage: &'static str, words: Vec<u32>) {
     if !is_vk_render_enabled() {
         return;
+    }
+    let compile_vk = stage == "cs";
+    if compile_vk {
+        if let Some(lock) = crate::vk_bridge::ensure_vk_host() {
+            let mut host = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if host.compiled_pipeline_count() < 256 {
+                match host.cache_compute_spirv(hash, &words) {
+                    Ok(true) => {
+                        let mut s = session().lock().unwrap_or_else(|e| e.into_inner());
+                        s.vk_pipes_ok += 1;
+                    }
+                    Ok(false) => {}
+                    Err(_) => {
+                        let mut s = session().lock().unwrap_or_else(|e| e.into_inner());
+                        s.vk_pipes_err += 1;
+                    }
+                }
+            }
+        }
     }
     let mut s = session().lock().unwrap_or_else(|e| e.into_inner());
     s.spirv_cache
@@ -151,11 +175,13 @@ pub fn on_frame_present(hwnd: isize, width: u32, height: u32) {
         info!(
             frames = s.frames_presented,
             spirv_cached = s.spirv_cache.len(),
+            vk_pipes_ok = s.vk_pipes_ok,
+            vk_pipes_err = s.vk_pipes_err,
             dispatches = s.total_dispatches,
             mesh_dispatches = s.total_mesh_dispatches,
             barriers_coalesced = s.total_barriers_coalesced,
             swapchain = s.swapchain_attached,
-            "vk_render phase 8.2 live frame bridge"
+            "vk_render phase 9.1 live Vulkan frame bridge"
         );
     }
     s.stream = VkCommandStream::new();

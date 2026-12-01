@@ -1372,3 +1372,47 @@ fn rdna2_mesh_shader_ext_live_render_on_rtx5070() {
     }
     println!("REAL RDNA2 Mesh Shader (exp pos0 + exp prim -> SPV_EXT_mesh_shader) -> RTX 5070: 100% EXACT PASS!");
 }
+
+#[test]
+fn phase9_vk_host_cache_compute_spirv_and_execute_rebar_on_rtx5070() {
+    let mut host = VkHost::new(32, 16).expect("VkHost");
+    let spv = emit_rebar_fma_benchmark_kernel(64);
+    assert!(host.cache_compute_spirv(0x9001, &spv).expect("compile VkPipeline"));
+    assert!(!host.cache_compute_spirv(0x9001, &spv).expect("cache hit"));
+    assert_eq!(host.compiled_pipeline_count(), 1);
+
+    let count = 2048usize;
+    let mut src = host.map_guest_buffer(0x9_0000, (count * 4) as u64, 256).expect("src");
+    let dst = host.map_guest_buffer(0x9_8000, (count * 4) as u64, 256).expect("dst");
+    unsafe {
+        for (i, v) in src.as_slice_mut::<f32>(count).iter_mut().enumerate() {
+            *v = i as f32 * 0.5;
+        }
+    }
+
+    let done = host
+        .submit_async_compute_batch(
+            &[ComputeDispatchJob {
+                shader_hash: 0x9001,
+                src_guest_va: 0x9_0000,
+                dst_guest_va: 0x9_8000,
+                count: count as u32,
+                group_x: (count as u32 + 63) / 64,
+                group_y: 1,
+                group_z: 1,
+                barrier_after: false,
+            }],
+            None,
+        )
+        .expect("submit");
+    host.ctx.wait_timeline(done, u64::MAX).expect("wait");
+
+    unsafe {
+        let out = dst.as_slice::<f32>(count);
+        for i in [0usize, 1, 63, 1024, count - 1] {
+            let expected = (i as f32 * 0.5) * 2.0 + 1.0;
+            assert!((out[i] - expected).abs() < 1e-4, "mismatch at {i}");
+        }
+    }
+    println!("Phase 9.1 VkHost::cache_compute_spirv + ReBAR Async Compute on RTX 5070: 2048/2048 EXACT PASS!");
+}

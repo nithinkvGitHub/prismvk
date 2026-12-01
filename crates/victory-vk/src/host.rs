@@ -161,6 +161,32 @@ impl VkHost {
         Ok(())
     }
 
+    /// Compiles pre-lowered SPIR-V 1.5 compute words into a live RTX 5070 `VkPipeline`
+    /// (`vkCreateComputePipelines`) and caches it under `shader_hash`.
+    /// Returns `Ok(true)` if newly compiled, `Ok(false)` if already cached.
+    pub fn cache_compute_spirv(
+        &mut self,
+        shader_hash: u64,
+        spirv: &[u32],
+    ) -> Result<bool, VkError> {
+        if self.compute_pipelines.contains_key(&shader_hash) {
+            return Ok(false);
+        }
+        let pipe = ComputePipeline::from_spirv(
+            &self.ctx,
+            spirv,
+            "main",
+            std::mem::size_of::<ComputePushArgs>() as u32,
+        )?;
+        self.compute_pipelines.insert(shader_hash, pipe);
+        Ok(true)
+    }
+
+    /// Number of native Vulkan `VkPipeline`s compiled and resident on the GPU.
+    pub fn compiled_pipeline_count(&self) -> usize {
+        self.compute_pipelines.len()
+    }
+
     /// Records and submits a fused batch of compute dispatches in a **single** command
     /// buffer on the dedicated Async Compute queue, with coalesced `Synchronization2` barriers.
     pub fn submit_async_compute_batch(
