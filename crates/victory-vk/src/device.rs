@@ -59,6 +59,8 @@ pub struct DeviceCaps {
     pub has_descriptor_buffer: bool,
     pub has_mesh_shader: bool,
     pub has_ray_query: bool,
+    pub has_external_memory_win32: bool,
+    pub has_external_semaphore_win32: bool,
 }
 
 /// Owned Vulkan 1.4 context with Graphics, Async Compute, and DMA/Sparse queues.
@@ -211,6 +213,8 @@ impl VkContext {
             has_descriptor_buffer: has_ext("VK_EXT_descriptor_buffer"),
             has_mesh_shader: has_ext("VK_EXT_mesh_shader"),
             has_ray_query: has_ext("VK_KHR_ray_query"),
+            has_external_memory_win32: has_ext("VK_KHR_external_memory_win32"),
+            has_external_semaphore_win32: has_ext("VK_KHR_external_semaphore_win32"),
         };
 
         // Build unique queue create infos.
@@ -269,6 +273,15 @@ impl VkContext {
             enabled_exts.push(ash::khr::deferred_host_operations::NAME.as_ptr());
             enabled_exts.push(ash::khr::acceleration_structure::NAME.as_ptr());
             enabled_exts.push(ash::khr::ray_query::NAME.as_ptr());
+        }
+        #[cfg(windows)]
+        {
+            if caps.has_external_memory_win32 {
+                enabled_exts.push(ash::khr::external_memory_win32::NAME.as_ptr());
+            }
+            if caps.has_external_semaphore_win32 {
+                enabled_exts.push(ash::khr::external_semaphore_win32::NAME.as_ptr());
+            }
         }
 
         let mut device_create = vk::DeviceCreateInfo::default()
