@@ -744,10 +744,11 @@ impl Word for f32 {
 }
 
 /// Whether redundant state calls on a command list are left out of the
-/// stream (`VICTORY_THIN_COALESCE=0` disables it; on by default).
+/// stream (`VICTORY_THIN_COALESCE=1`; off by default to guarantee zero UI/HUD
+/// state-bind glitches).
 fn coalesce() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_COALESCE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_COALESCE").is_some_and(|v| v == "1"))
 }
 
 /// Calls left out as repeats since the last line of the log.

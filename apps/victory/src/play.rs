@@ -155,22 +155,18 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_WC_PIECES", "2"),
     ("VICTORY_WC_NO_BACK_PC", "1"),
     ("VICTORY_WC_NO_BACK_MIN_BYTES", "1024"),
-    // Submission CPU pipelining & anti-stutter guard stack (foxhound v0.8.2):
+    // Submission CPU pipelining & anti-stutter guard stack:
     // - SUBMIT_SPLIT + OFF_LINE: prepare next submission while sender records card copies & submits (-4.5 ms).
-    // - FAULT_UNLOCKED + STORE_BESIDE + GUARD_HOT=50: eliminates 13-17 ms title-thread guard stalls & VirtualProtect TLB shootdowns.
-    // - WAIT_SPIN=250: bounded 250 us spin on the submitting thread to avoid 2-4 ms OS thread-wakeup latency.
-    // (VICTORY_ASK_FIRST kept off: regressed write-watch time from 3.3 ms to 6.3-9.7 ms.)
+    // - FAULT_UNLOCKED + STORE_BESIDE: eliminates title-thread guard stalls without GUARD_HOT's +30 MB/frame dirty-copy inflation.
+    // - GUARD_BATCH=0: avoids +3.8 ms upfront guard_ahead scan before refresh_front sifts out 90% clean spans.
+    // - WAIT_SPIN=250 + WIDE_CHUNK=8: eliminates 2-4 ms OS wakeup latency and cuts cross-core atomic contention 8x.
     ("VICTORY_SUBMIT_SPLIT", "1"),
     ("VICTORY_OFF_LINE", "1"),
     ("VICTORY_FAULT_UNLOCKED", "1"),
     ("VICTORY_STORE_BESIDE", "1"),
-    ("VICTORY_GUARD_HOT", "50"),
+    ("VICTORY_GUARD_BATCH", "0"),
     ("VICTORY_WAIT_SPIN", "250"),
-    // Wall-breaker CPU & GPU command batching:
-    // - WIDE_CHUNK=8: cuts cross-core atomic contention on scoped_rem by 8x during parallel refreshes.
-    // - INDIRECT_MERGE=1: coalesces adjacent ExecuteIndirect calls with matching state.
     ("VICTORY_WIDE_CHUNK", "8"),
-    ("VICTORY_INDIRECT_MERGE", "1"),
 ];
 
 /// Settings a start keeps from its surroundings; every other
