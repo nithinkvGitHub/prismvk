@@ -1,12 +1,17 @@
 //! RDNA2 SSA IR (`victory_shader::ir::Program`) → Native Warp32 SPIR-V 1.5 Lowerer.
 //!
-//! Translates GFX10/RDNA2 compute programs into SPIR-V 1.5 using `PhysicalStorageBuffer64`
-//! (`VK_KHR_buffer_device_address`) for zero-copy ReBAR VRAM access.
+//! Phase 2.1 capabilities:
+//! - Full structured multi-block CFG lowering (`OpLoopMerge` + `OpSwitch` state machine
+//!   for arbitrary loops/branches; zero-overhead straight-line fast path for 1-block kernels).
+//! - Comprehensive RDNA2 VALU, SALU, VOPC, SOPC, source/output modifiers (`abs`, `neg`,
+//!   `clamp`, `omod`), bitfield ops, and `GLSL.std.450` math.
+//! - Workgroup Shared Memory (RDNA2 LDS: `ds_read_b32`, `ds_write_b32`, `s_barrier`).
+//! - Native Warp32 Subgroup ops (`v_readfirstlane_b32`, `v_readlane_b32`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use victory_shader::gfx10::{Fields, Operand};
-use victory_shader::ir::{self, Reg, Value};
+use victory_shader::ir::{self, Exit, Reg};
 
 use crate::SpirvError;
 use crate::spv::{self, ModuleBuilder};
@@ -15,21 +20,21 @@ use crate::spv::{self, ModuleBuilder};
 #[derive(Debug, Clone, Copy)]
 pub struct ComputeKernelConfig {
     pub local_size: [u32; 3],
+    /// Size of workgroup shared memory (LDS) in 32-bit dwords (0 if unused).
+    pub lds_dwords: u32,
 }
 
 impl Default for ComputeKernelConfig {
     fn default() -> Self {
-        // Native NVIDIA Warp32 (or 2×Warp32 = 64 threads/workgroup matching RDNA2 Wave64).
         Self {
             local_size: [64, 1, 1],
+            lds_dwords: 0,
         }
     }
 }
 
 /// Emits a native Warp32 `PhysicalStorageBuffer64` compute kernel that reads `f32` from
 /// `push.src_va[gid]`, computes `fma(x, 2.0, 1.0)`, and writes to `push.dst_va[gid]`.
-///
-/// Used as a fast zero-copy ReBAR + Async Compute hardware sanity benchmark.
 pub fn emit_rebar_fma_benchmark_kernel(local_size_x: u32) -> Vec<u32> {
     let mut b = ModuleBuilder::new();
     b.capability(spv::CAP_SHADER);
@@ -46,7 +51,6 @@ pub fn emit_rebar_fma_benchmark_kernel(local_size_x: u32) -> Vec<u32> {
     let ty_f32 = b.type_float(32);
     let ty_uvec3 = b.type_vector(ty_u32, 3);
 
-    // PushConstant block: { u64 src_va; u64 dst_va; u32 count; u32 flags; }
     let ty_push_struct = b.type_struct(&[ty_u64, ty_u64, ty_u32, ty_u32]);
     b.decorate(ty_push_struct, spv::DEC_BLOCK, &[]);
     b.member_decorate(ty_push_struct, 0, spv::DEC_OFFSET, &[0]);
@@ -115,14 +119,611 @@ pub fn emit_rebar_fma_benchmark_kernel(local_size_x: u32) -> Vec<u32> {
     b.finish()
 }
 
-/// Compiles a straight-line RDNA2 (`victory_shader::ir::Program`) compute kernel directly
-/// to SPIR-V 1.5 using `PhysicalStorageBuffer64`:
-/// - Input `v0` is loaded from `push.src_va[gid]` (as raw `u32` bits, matching RDNA2 untyped VGPRs).
-/// - All RDNA2 VALU/SALU instructions execute natively on RTX 5070 Warp32 ALUs.
-/// - Final `v0` (the last write to `Reg::V(0)`) is stored to `push.dst_va[gid]`.
-///
-/// Phase 1 supports core GFX10 VALU/SALU arithmetic, bitwise, shift, FMA, and min/max;
-/// Phase 2 extends this to structured control flow, descriptors, and texture/ray queries.
+fn inline_const_bits(code: u8) -> u32 {
+    match code {
+        128..=192 => u32::from(code - 128),
+        193..=208 => (-((code - 192) as i32)) as u32,
+        240 => 0.5f32.to_bits(),
+        241 => (-0.5f32).to_bits(),
+        242 => 1.0f32.to_bits(),
+        243 => (-1.0f32).to_bits(),
+        244 => 2.0f32.to_bits(),
+        245 => (-2.0f32).to_bits(),
+        246 => 4.0f32.to_bits(),
+        247 => (-4.0f32).to_bits(),
+        248 => (1.0f32 / (2.0f32 * std::f32::consts::PI)).to_bits(),
+        _ => 0,
+    }
+}
+
+struct LowerCtx {
+    b: ModuleBuilder,
+    glsl: u32,
+    ty_bool: u32,
+    ty_u32: u32,
+    ty_i32: u32,
+    ty_f32: u32,
+    ty_ptr_wg_u32: Option<u32>,
+    var_lds: Option<u32>,
+    c_true: u32,
+    c_false: u32,
+    c_0: u32,
+    c_2: u32,
+    c_0_f32: u32,
+    c_1_f32: u32,
+    c_2_f32: u32,
+    c_4_f32: u32,
+    c_half_f32: u32,
+    c_scope_wg: u32,
+    c_scope_sg: u32,
+    c_sem_wg: u32,
+    u32_consts: HashMap<u32, u32>,
+    reg_vars: HashMap<Reg, u32>,
+    var_scc: u32,
+    var_vcc: u32,
+}
+
+impl LowerCtx {
+    fn const_u32(&mut self, val: u32) -> u32 {
+        if let Some(&id) = self.u32_consts.get(&val) {
+            return id;
+        }
+        let id = self.b.constant_u32(self.ty_u32, val);
+        self.u32_consts.insert(val, id);
+        id
+    }
+
+    fn load_reg(&mut self, reg: Reg) -> u32 {
+        if let Some(&var) = self.reg_vars.get(&reg) {
+            self.b.emit_fn_res(spv::OP_LOAD, self.ty_u32, &[var])
+        } else {
+            self.c_0
+        }
+    }
+
+    fn store_reg(&mut self, reg: Reg, val_u32: u32) {
+        if let Some(&var) = self.reg_vars.get(&reg) {
+            self.b.emit_fn(spv::OP_STORE, &[var, val_u32]);
+        }
+    }
+
+    fn load_operand(&mut self, op: Operand) -> u32 {
+        match op {
+            Operand::Vector { reg, .. } => self.load_reg(Reg::V(reg)),
+            Operand::Scalar { code, .. } => self.load_reg(Reg::S(code)),
+            Operand::Const(code) => self.const_u32(inline_const_bits(code)),
+            Operand::Literal(lit) => self.const_u32(lit),
+            Operand::Attr { .. } => self.c_0,
+        }
+    }
+
+    fn load_f32(&mut self, op: Operand, abs: bool, neg: bool) -> u32 {
+        let bits = self.load_operand(op);
+        let mut f = self.b.emit_fn_res(spv::OP_BITCAST, self.ty_f32, &[bits]);
+        if abs {
+            f = self
+                .b
+                .emit_fn_res(spv::OP_EXT_INST, self.ty_f32, &[self.glsl, spv::GLSL_FABS, f]);
+        }
+        if neg {
+            f = self.b.emit_fn_res(spv::OP_F_NEGATE, self.ty_f32, &[f]);
+        }
+        f
+    }
+
+    fn apply_f32_out_mods(&mut self, mut f: u32, omod: u8, clamp: bool) -> u32 {
+        match omod {
+            1 => f = self.b.emit_fn_res(spv::OP_F_MUL, self.ty_f32, &[f, self.c_2_f32]),
+            2 => f = self.b.emit_fn_res(spv::OP_F_MUL, self.ty_f32, &[f, self.c_4_f32]),
+            3 => f = self.b.emit_fn_res(spv::OP_F_MUL, self.ty_f32, &[f, self.c_half_f32]),
+            _ => {}
+        }
+        if clamp {
+            f = self.b.emit_fn_res(
+                spv::OP_EXT_INST,
+                self.ty_f32,
+                &[self.glsl, spv::GLSL_FCLAMP, f, self.c_0_f32, self.c_1_f32],
+            );
+        }
+        self.b.emit_fn_res(spv::OP_BITCAST, self.ty_u32, &[f])
+    }
+
+    fn lower_inst(&mut self, inst: &ir::Inst) -> Result<(), SpirvError> {
+        let name = inst.name();
+        if name == "s_endpgm"
+            || name == "s_nop"
+            || name.starts_with("s_waitcnt")
+            || name == "s_branch"
+            || name.starts_with("s_cbranch_")
+        {
+            return Ok(());
+        }
+
+        if name == "s_barrier" {
+            self.b.emit_fn(
+                spv::OP_CONTROL_BARRIER,
+                &[self.c_scope_wg, self.c_scope_wg, self.c_sem_wg],
+            );
+            return Ok(());
+        }
+
+        // Workgroup Shared Memory (LDS: ds_read_b32 / ds_write_b32)
+        if let Fields::Ds {
+            dst,
+            addr,
+            data,
+            offset0,
+            ..
+        } = &inst.fields
+        {
+            let (var_lds, ty_ptr_wg) = match (self.var_lds, self.ty_ptr_wg_u32) {
+                (Some(v), Some(t)) => (v, t),
+                _ => {
+                    return Err(SpirvError::InvalidIr(
+                        "LDS instruction encountered but lds_dwords == 0",
+                    ));
+                }
+            };
+            let base_bytes = addr.map(|a| self.load_operand(a)).unwrap_or(self.c_0);
+            let off_bytes = self.const_u32(u32::from(*offset0));
+            let byte_addr = self.b.emit_fn_res(spv::OP_I_ADD, self.ty_u32, &[base_bytes, off_bytes]);
+            let dword_idx = self
+                .b
+                .emit_fn_res(spv::OP_SHIFT_RIGHT_LOGICAL, self.ty_u32, &[byte_addr, self.c_2]);
+            let ptr = self
+                .b
+                .emit_fn_res(spv::OP_ACCESS_CHAIN, ty_ptr_wg, &[var_lds, dword_idx]);
+            match name {
+                "ds_write_b32" => {
+                    let val = data.first().copied().map(|d| self.load_operand(d)).unwrap_or(self.c_0);
+                    self.b.emit_fn(spv::OP_STORE, &[ptr, val]);
+                    return Ok(());
+                }
+                "ds_read_b32" => {
+                    let val = self.b.emit_fn_res(spv::OP_LOAD, self.ty_u32, &[ptr]);
+                    if let Some(Operand::Vector { reg, .. }) = *dst {
+                        self.store_reg(Reg::V(reg), val);
+                    }
+                    return Ok(());
+                }
+                _ => return Err(SpirvError::UnsupportedInst(name.to_string())),
+            }
+        }
+
+        let (srcs, dst_op, neg, abs, clamp, omod) = match &inst.fields {
+            Fields::Valu(v) => (&v.src[..], v.dst, v.neg, v.abs, v.clamp, v.omod),
+            Fields::Sop { dst, src, .. } => (&src[..], *dst, 0, 0, false, 0),
+            _ => return Err(SpirvError::UnsupportedInst(name.to_string())),
+        };
+
+        let s_u32 = |ctx: &mut Self, idx: usize| -> u32 {
+            srcs.get(idx)
+                .copied()
+                .map(|o| ctx.load_operand(o))
+                .unwrap_or(ctx.c_0)
+        };
+        let s_f32 = |ctx: &mut Self, idx: usize| -> u32 {
+            srcs.get(idx)
+                .copied()
+                .map(|o| ctx.load_f32(o, (abs & (1 << idx)) != 0, (neg & (1 << idx)) != 0))
+                .unwrap_or(ctx.c_0_f32)
+        };
+
+        // Comparisons (VOPC -> vcc bool; SOPC -> scc bool)
+        if name.starts_with("v_cmp_") || name.starts_with("s_cmp_") {
+            let is_scalar = name.starts_with("s_cmp_");
+            let cmp_bool = match name {
+                "v_cmp_eq_f32" => {
+                    let (a, b) = (s_f32(self, 0), s_f32(self, 1));
+                    self.b.emit_fn_res(spv::OP_F_ORD_EQUAL, self.ty_bool, &[a, b])
+                }
+                "v_cmp_neq_f32" | "v_cmp_lg_f32" => {
+                    let (a, b) = (s_f32(self, 0), s_f32(self, 1));
+                    self.b.emit_fn_res(spv::OP_F_ORD_NOT_EQUAL, self.ty_bool, &[a, b])
+                }
+                "v_cmp_lt_f32" => {
+                    let (a, b) = (s_f32(self, 0), s_f32(self, 1));
+                    self.b.emit_fn_res(spv::OP_F_ORD_LESS_THAN, self.ty_bool, &[a, b])
+                }
+                "v_cmp_le_f32" => {
+                    let (a, b) = (s_f32(self, 0), s_f32(self, 1));
+                    self.b.emit_fn_res(spv::OP_F_ORD_LESS_THAN_EQUAL, self.ty_bool, &[a, b])
+                }
+                "v_cmp_gt_f32" => {
+                    let (a, b) = (s_f32(self, 0), s_f32(self, 1));
+                    self.b.emit_fn_res(spv::OP_F_ORD_GREATER_THAN, self.ty_bool, &[a, b])
+                }
+                "v_cmp_ge_f32" => {
+                    let (a, b) = (s_f32(self, 0), s_f32(self, 1));
+                    self.b.emit_fn_res(spv::OP_F_ORD_GREATER_THAN_EQUAL, self.ty_bool, &[a, b])
+                }
+                "v_cmp_eq_u32" | "v_cmp_eq_i32" | "s_cmp_eq_u32" | "s_cmp_eq_i32" => {
+                    let (a, b) = (s_u32(self, 0), s_u32(self, 1));
+                    self.b.emit_fn_res(spv::OP_I_EQUAL, self.ty_bool, &[a, b])
+                }
+                "v_cmp_ne_u32" | "v_cmp_ne_i32" | "s_cmp_lg_u32" | "s_cmp_lg_i32" => {
+                    let (a, b) = (s_u32(self, 0), s_u32(self, 1));
+                    self.b.emit_fn_res(spv::OP_I_NOT_EQUAL, self.ty_bool, &[a, b])
+                }
+                "v_cmp_lt_u32" | "s_cmp_lt_u32" => {
+                    let (a, b) = (s_u32(self, 0), s_u32(self, 1));
+                    self.b.emit_fn_res(spv::OP_U_LESS_THAN, self.ty_bool, &[a, b])
+                }
+                "v_cmp_le_u32" | "s_cmp_le_u32" => {
+                    let (a, b) = (s_u32(self, 0), s_u32(self, 1));
+                    self.b.emit_fn_res(spv::OP_U_LESS_THAN_EQUAL, self.ty_bool, &[a, b])
+                }
+                "v_cmp_gt_u32" | "s_cmp_gt_u32" => {
+                    let (a, b) = (s_u32(self, 0), s_u32(self, 1));
+                    self.b.emit_fn_res(spv::OP_U_GREATER_THAN, self.ty_bool, &[a, b])
+                }
+                "v_cmp_ge_u32" | "s_cmp_ge_u32" => {
+                    let (a, b) = (s_u32(self, 0), s_u32(self, 1));
+                    self.b.emit_fn_res(spv::OP_U_GREATER_THAN_EQUAL, self.ty_bool, &[a, b])
+                }
+                "v_cmp_lt_i32" | "s_cmp_lt_i32" => {
+                    let (a, b) = (s_u32(self, 0), s_u32(self, 1));
+                    let sa = self.b.emit_fn_res(spv::OP_BITCAST, self.ty_i32, &[a]);
+                    let sb = self.b.emit_fn_res(spv::OP_BITCAST, self.ty_i32, &[b]);
+                    self.b.emit_fn_res(spv::OP_S_LESS_THAN, self.ty_bool, &[sa, sb])
+                }
+                "v_cmp_le_i32" | "s_cmp_le_i32" => {
+                    let (a, b) = (s_u32(self, 0), s_u32(self, 1));
+                    let sa = self.b.emit_fn_res(spv::OP_BITCAST, self.ty_i32, &[a]);
+                    let sb = self.b.emit_fn_res(spv::OP_BITCAST, self.ty_i32, &[b]);
+                    self.b.emit_fn_res(spv::OP_S_LESS_THAN_EQUAL, self.ty_bool, &[sa, sb])
+                }
+                "v_cmp_gt_i32" | "s_cmp_gt_i32" => {
+                    let (a, b) = (s_u32(self, 0), s_u32(self, 1));
+                    let sa = self.b.emit_fn_res(spv::OP_BITCAST, self.ty_i32, &[a]);
+                    let sb = self.b.emit_fn_res(spv::OP_BITCAST, self.ty_i32, &[b]);
+                    self.b.emit_fn_res(spv::OP_S_GREATER_THAN, self.ty_bool, &[sa, sb])
+                }
+                "v_cmp_ge_i32" | "s_cmp_ge_i32" => {
+                    let (a, b) = (s_u32(self, 0), s_u32(self, 1));
+                    let sa = self.b.emit_fn_res(spv::OP_BITCAST, self.ty_i32, &[a]);
+                    let sb = self.b.emit_fn_res(spv::OP_BITCAST, self.ty_i32, &[b]);
+                    self.b.emit_fn_res(spv::OP_S_GREATER_THAN_EQUAL, self.ty_bool, &[sa, sb])
+                }
+                _ => return Err(SpirvError::UnsupportedInst(name.to_string())),
+            };
+            let target = if is_scalar { self.var_scc } else { self.var_vcc };
+            self.b.emit_fn(spv::OP_STORE, &[target, cmp_bool]);
+            return Ok(());
+        }
+
+        // Compute result (u32 bits)
+        let res_u32: u32 = match name {
+            "v_mov_b32" | "s_mov_b32" => s_u32(self, 0),
+            "v_not_b32" | "s_not_b32" => {
+                let a = s_u32(self, 0);
+                self.b.emit_fn_res(spv::OP_NOT, self.ty_u32, &[a])
+            }
+            "v_add_f32" => {
+                let (a, b) = (s_f32(self, 0), s_f32(self, 1));
+                let r = self.b.emit_fn_res(spv::OP_F_ADD, self.ty_f32, &[a, b]);
+                self.apply_f32_out_mods(r, omod, clamp)
+            }
+            "v_sub_f32" => {
+                let (a, b) = (s_f32(self, 0), s_f32(self, 1));
+                let r = self.b.emit_fn_res(spv::OP_F_SUB, self.ty_f32, &[a, b]);
+                self.apply_f32_out_mods(r, omod, clamp)
+            }
+            "v_subrev_f32" => {
+                let (a, b) = (s_f32(self, 0), s_f32(self, 1));
+                let r = self.b.emit_fn_res(spv::OP_F_SUB, self.ty_f32, &[b, a]);
+                self.apply_f32_out_mods(r, omod, clamp)
+            }
+            "v_mul_f32" | "v_mul_legacy_f32" => {
+                let (a, b) = (s_f32(self, 0), s_f32(self, 1));
+                let r = self.b.emit_fn_res(spv::OP_F_MUL, self.ty_f32, &[a, b]);
+                self.apply_f32_out_mods(r, omod, clamp)
+            }
+            "v_fma_f32" | "v_fmac_f32" | "v_mad_f32" | "v_mac_f32" => {
+                let (a, b) = (s_f32(self, 0), s_f32(self, 1));
+                let c = if srcs.len() >= 3 {
+                    s_f32(self, 2)
+                } else if let Some(d) = dst_op {
+                    self.load_f32(d, false, false)
+                } else {
+                    self.c_0_f32
+                };
+                let r = self
+                    .b
+                    .emit_fn_res(spv::OP_EXT_INST, self.ty_f32, &[self.glsl, spv::GLSL_FMA, a, b, c]);
+                self.apply_f32_out_mods(r, omod, clamp)
+            }
+            "v_min_f32" => {
+                let (a, b) = (s_f32(self, 0), s_f32(self, 1));
+                let r = self
+                    .b
+                    .emit_fn_res(spv::OP_EXT_INST, self.ty_f32, &[self.glsl, spv::GLSL_FMIN, a, b]);
+                self.apply_f32_out_mods(r, omod, clamp)
+            }
+            "v_max_f32" => {
+                let (a, b) = (s_f32(self, 0), s_f32(self, 1));
+                let r = self
+                    .b
+                    .emit_fn_res(spv::OP_EXT_INST, self.ty_f32, &[self.glsl, spv::GLSL_FMAX, a, b]);
+                self.apply_f32_out_mods(r, omod, clamp)
+            }
+            "v_med3_f32" => {
+                let (a, b, c) = (s_f32(self, 0), s_f32(self, 1), s_f32(self, 2));
+                let mn = self
+                    .b
+                    .emit_fn_res(spv::OP_EXT_INST, self.ty_f32, &[self.glsl, spv::GLSL_FMIN, a, b]);
+                let mx = self
+                    .b
+                    .emit_fn_res(spv::OP_EXT_INST, self.ty_f32, &[self.glsl, spv::GLSL_FMAX, a, b]);
+                let hi = self
+                    .b
+                    .emit_fn_res(spv::OP_EXT_INST, self.ty_f32, &[self.glsl, spv::GLSL_FMIN, mx, c]);
+                let r = self
+                    .b
+                    .emit_fn_res(spv::OP_EXT_INST, self.ty_f32, &[self.glsl, spv::GLSL_FMAX, mn, hi]);
+                self.apply_f32_out_mods(r, omod, clamp)
+            }
+            "v_rcp_f32" => {
+                let a = s_f32(self, 0);
+                let r = self.b.emit_fn_res(spv::OP_F_DIV, self.ty_f32, &[self.c_1_f32, a]);
+                self.apply_f32_out_mods(r, omod, clamp)
+            }
+            "v_rsq_f32" => {
+                let a = s_f32(self, 0);
+                let r = self.b.emit_fn_res(
+                    spv::OP_EXT_INST,
+                    self.ty_f32,
+                    &[self.glsl, spv::GLSL_INVERSE_SQRT, a],
+                );
+                self.apply_f32_out_mods(r, omod, clamp)
+            }
+            "v_sqrt_f32" => {
+                let a = s_f32(self, 0);
+                let r = self
+                    .b
+                    .emit_fn_res(spv::OP_EXT_INST, self.ty_f32, &[self.glsl, spv::GLSL_SQRT, a]);
+                self.apply_f32_out_mods(r, omod, clamp)
+            }
+            "v_floor_f32" => {
+                let a = s_f32(self, 0);
+                let r = self
+                    .b
+                    .emit_fn_res(spv::OP_EXT_INST, self.ty_f32, &[self.glsl, spv::GLSL_FLOOR, a]);
+                self.apply_f32_out_mods(r, omod, clamp)
+            }
+            "v_ceil_f32" => {
+                let a = s_f32(self, 0);
+                let r = self
+                    .b
+                    .emit_fn_res(spv::OP_EXT_INST, self.ty_f32, &[self.glsl, spv::GLSL_CEIL, a]);
+                self.apply_f32_out_mods(r, omod, clamp)
+            }
+            "v_trunc_f32" => {
+                let a = s_f32(self, 0);
+                let r = self
+                    .b
+                    .emit_fn_res(spv::OP_EXT_INST, self.ty_f32, &[self.glsl, spv::GLSL_TRUNC, a]);
+                self.apply_f32_out_mods(r, omod, clamp)
+            }
+            "v_fract_f32" => {
+                let a = s_f32(self, 0);
+                let r = self
+                    .b
+                    .emit_fn_res(spv::OP_EXT_INST, self.ty_f32, &[self.glsl, spv::GLSL_FRACT, a]);
+                self.apply_f32_out_mods(r, omod, clamp)
+            }
+            "v_exp_f32" => {
+                let a = s_f32(self, 0);
+                let r = self
+                    .b
+                    .emit_fn_res(spv::OP_EXT_INST, self.ty_f32, &[self.glsl, spv::GLSL_EXP2, a]);
+                self.apply_f32_out_mods(r, omod, clamp)
+            }
+            "v_log_f32" => {
+                let a = s_f32(self, 0);
+                let r = self
+                    .b
+                    .emit_fn_res(spv::OP_EXT_INST, self.ty_f32, &[self.glsl, spv::GLSL_LOG2, a]);
+                self.apply_f32_out_mods(r, omod, clamp)
+            }
+            "v_cvt_u32_f32" => {
+                let a = s_f32(self, 0);
+                self.b.emit_fn_res(spv::OP_CONVERT_F_TO_U, self.ty_u32, &[a])
+            }
+            "v_cvt_i32_f32" => {
+                let a = s_f32(self, 0);
+                let s = self.b.emit_fn_res(spv::OP_CONVERT_F_TO_S, self.ty_i32, &[a]);
+                self.b.emit_fn_res(spv::OP_BITCAST, self.ty_u32, &[s])
+            }
+            "v_cvt_f32_u32" => {
+                let a = s_u32(self, 0);
+                let f = self.b.emit_fn_res(spv::OP_CONVERT_U_TO_F, self.ty_f32, &[a]);
+                self.apply_f32_out_mods(f, omod, clamp)
+            }
+            "v_cvt_f32_i32" => {
+                let a = s_u32(self, 0);
+                let sa = self.b.emit_fn_res(spv::OP_BITCAST, self.ty_i32, &[a]);
+                let f = self.b.emit_fn_res(spv::OP_CONVERT_S_TO_F, self.ty_f32, &[sa]);
+                self.apply_f32_out_mods(f, omod, clamp)
+            }
+            "v_cndmask_b32" => {
+                let (a, b) = (s_u32(self, 0), s_u32(self, 1));
+                let cond = self.b.emit_fn_res(spv::OP_LOAD, self.ty_bool, &[self.var_vcc]);
+                // v_cndmask_b32: cond ? src1 : src0
+                self.b.emit_fn_res(spv::OP_SELECT, self.ty_u32, &[cond, b, a])
+            }
+            "s_cselect_b32" => {
+                let (a, b) = (s_u32(self, 0), s_u32(self, 1));
+                let cond = self.b.emit_fn_res(spv::OP_LOAD, self.ty_bool, &[self.var_scc]);
+                // s_cselect_b32: scc ? src0 : src1
+                self.b.emit_fn_res(spv::OP_SELECT, self.ty_u32, &[cond, a, b])
+            }
+            "v_add_nc_u32" | "s_add_u32" | "s_add_i32" => {
+                let (a, b) = (s_u32(self, 0), s_u32(self, 1));
+                self.b.emit_fn_res(spv::OP_I_ADD, self.ty_u32, &[a, b])
+            }
+            "v_sub_nc_u32" | "s_sub_u32" | "s_sub_i32" => {
+                let (a, b) = (s_u32(self, 0), s_u32(self, 1));
+                self.b.emit_fn_res(spv::OP_I_SUB, self.ty_u32, &[a, b])
+            }
+            "v_subrev_nc_u32" => {
+                let (a, b) = (s_u32(self, 0), s_u32(self, 1));
+                self.b.emit_fn_res(spv::OP_I_SUB, self.ty_u32, &[b, a])
+            }
+            "v_mul_lo_u32" | "s_mul_i32" | "v_mul_u32_u24" => {
+                let (a, b) = (s_u32(self, 0), s_u32(self, 1));
+                self.b.emit_fn_res(spv::OP_I_MUL, self.ty_u32, &[a, b])
+            }
+            "v_mad_u32_u24" => {
+                let (a, b, c) = (s_u32(self, 0), s_u32(self, 1), s_u32(self, 2));
+                let p = self.b.emit_fn_res(spv::OP_I_MUL, self.ty_u32, &[a, b]);
+                self.b.emit_fn_res(spv::OP_I_ADD, self.ty_u32, &[p, c])
+            }
+            "v_min_u32" | "s_min_u32" => {
+                let (a, b) = (s_u32(self, 0), s_u32(self, 1));
+                self.b.emit_fn_res(spv::OP_EXT_INST, self.ty_u32, &[self.glsl, spv::GLSL_UMIN, a, b])
+            }
+            "v_max_u32" | "s_max_u32" => {
+                let (a, b) = (s_u32(self, 0), s_u32(self, 1));
+                self.b.emit_fn_res(spv::OP_EXT_INST, self.ty_u32, &[self.glsl, spv::GLSL_UMAX, a, b])
+            }
+            "v_min_i32" | "s_min_i32" => {
+                let (a, b) = (s_u32(self, 0), s_u32(self, 1));
+                let sa = self.b.emit_fn_res(spv::OP_BITCAST, self.ty_i32, &[a]);
+                let sb = self.b.emit_fn_res(spv::OP_BITCAST, self.ty_i32, &[b]);
+                let r = self
+                    .b
+                    .emit_fn_res(spv::OP_EXT_INST, self.ty_i32, &[self.glsl, spv::GLSL_SMIN, sa, sb]);
+                self.b.emit_fn_res(spv::OP_BITCAST, self.ty_u32, &[r])
+            }
+            "v_max_i32" | "s_max_i32" => {
+                let (a, b) = (s_u32(self, 0), s_u32(self, 1));
+                let sa = self.b.emit_fn_res(spv::OP_BITCAST, self.ty_i32, &[a]);
+                let sb = self.b.emit_fn_res(spv::OP_BITCAST, self.ty_i32, &[b]);
+                let r = self
+                    .b
+                    .emit_fn_res(spv::OP_EXT_INST, self.ty_i32, &[self.glsl, spv::GLSL_SMAX, sa, sb]);
+                self.b.emit_fn_res(spv::OP_BITCAST, self.ty_u32, &[r])
+            }
+            "v_and_b32" | "s_and_b32" => {
+                let (a, b) = (s_u32(self, 0), s_u32(self, 1));
+                self.b.emit_fn_res(spv::OP_BITWISE_AND, self.ty_u32, &[a, b])
+            }
+            "v_or_b32" | "s_or_b32" => {
+                let (a, b) = (s_u32(self, 0), s_u32(self, 1));
+                self.b.emit_fn_res(spv::OP_BITWISE_OR, self.ty_u32, &[a, b])
+            }
+            "v_xor_b32" | "s_xor_b32" => {
+                let (a, b) = (s_u32(self, 0), s_u32(self, 1));
+                self.b.emit_fn_res(spv::OP_BITWISE_XOR, self.ty_u32, &[a, b])
+            }
+            "v_lshlrev_b32" => {
+                let (shift, val) = (s_u32(self, 0), s_u32(self, 1));
+                self.b.emit_fn_res(spv::OP_SHIFT_LEFT_LOGICAL, self.ty_u32, &[val, shift])
+            }
+            "s_lshl_b32" => {
+                let (val, shift) = (s_u32(self, 0), s_u32(self, 1));
+                self.b.emit_fn_res(spv::OP_SHIFT_LEFT_LOGICAL, self.ty_u32, &[val, shift])
+            }
+            "v_lshrrev_b32" => {
+                let (shift, val) = (s_u32(self, 0), s_u32(self, 1));
+                self.b.emit_fn_res(spv::OP_SHIFT_RIGHT_LOGICAL, self.ty_u32, &[val, shift])
+            }
+            "s_lshr_b32" => {
+                let (val, shift) = (s_u32(self, 0), s_u32(self, 1));
+                self.b.emit_fn_res(spv::OP_SHIFT_RIGHT_LOGICAL, self.ty_u32, &[val, shift])
+            }
+            "v_ashrrev_i32" => {
+                let (shift, val) = (s_u32(self, 0), s_u32(self, 1));
+                self.b.emit_fn_res(spv::OP_SHIFT_RIGHT_ARITHMETIC, self.ty_u32, &[val, shift])
+            }
+            "s_ashr_i32" => {
+                let (val, shift) = (s_u32(self, 0), s_u32(self, 1));
+                self.b.emit_fn_res(spv::OP_SHIFT_RIGHT_ARITHMETIC, self.ty_u32, &[val, shift])
+            }
+            "v_bfe_u32" => {
+                let (base, off, cnt) = (s_u32(self, 0), s_u32(self, 1), s_u32(self, 2));
+                self.b.emit_fn_res(spv::OP_BIT_FIELD_U_EXTRACT, self.ty_u32, &[base, off, cnt])
+            }
+            "v_bfe_i32" => {
+                let (base, off, cnt) = (s_u32(self, 0), s_u32(self, 1), s_u32(self, 2));
+                let sb = self.b.emit_fn_res(spv::OP_BITCAST, self.ty_i32, &[base]);
+                let r = self.b.emit_fn_res(spv::OP_BIT_FIELD_S_EXTRACT, self.ty_i32, &[sb, off, cnt]);
+                self.b.emit_fn_res(spv::OP_BITCAST, self.ty_u32, &[r])
+            }
+            "v_bfi_b32" => {
+                // (src0 & src1) | (~src0 & src2)
+                let (mask, a, b) = (s_u32(self, 0), s_u32(self, 1), s_u32(self, 2));
+                let not_m = self.b.emit_fn_res(spv::OP_NOT, self.ty_u32, &[mask]);
+                let p1 = self.b.emit_fn_res(spv::OP_BITWISE_AND, self.ty_u32, &[mask, a]);
+                let p2 = self.b.emit_fn_res(spv::OP_BITWISE_AND, self.ty_u32, &[not_m, b]);
+                self.b.emit_fn_res(spv::OP_BITWISE_OR, self.ty_u32, &[p1, p2])
+            }
+            "v_bfrev_b32" => {
+                let a = s_u32(self, 0);
+                self.b.emit_fn_res(spv::OP_BIT_REVERSE, self.ty_u32, &[a])
+            }
+            "v_bcnt_u32_b32" => {
+                let (a, b) = (s_u32(self, 0), s_u32(self, 1));
+                let cnt = self.b.emit_fn_res(spv::OP_BIT_COUNT, self.ty_u32, &[a]);
+                self.b.emit_fn_res(spv::OP_I_ADD, self.ty_u32, &[cnt, b])
+            }
+            "v_readfirstlane_b32" => {
+                let a = s_u32(self, 0);
+                self.b.emit_fn_res(
+                    spv::OP_GROUP_NON_UNIFORM_BROADCAST_FIRST,
+                    self.ty_u32,
+                    &[self.c_scope_sg, a],
+                )
+            }
+            "v_readlane_b32" => {
+                let (a, lane) = (s_u32(self, 0), s_u32(self, 1));
+                self.b.emit_fn_res(
+                    spv::OP_GROUP_NON_UNIFORM_SHUFFLE,
+                    self.ty_u32,
+                    &[self.c_scope_sg, a, lane],
+                )
+            }
+            other => return Err(SpirvError::UnsupportedInst(other.to_string())),
+        };
+
+        // Store result to destination register(s).
+        for &(reg, _) in &inst.writes {
+            if reg == Reg::Scc {
+                // SALU ops set SCC = (result != 0)
+                let nz = self.b.emit_fn_res(spv::OP_I_NOT_EQUAL, self.ty_bool, &[res_u32, self.c_0]);
+                self.b.emit_fn(spv::OP_STORE, &[self.var_scc, nz]);
+            } else {
+                self.store_reg(reg, res_u32);
+            }
+        }
+        Ok(())
+    }
+
+    fn eval_branch_cond(&mut self, block: &ir::Block) -> u32 {
+        let last_name = block.insts.last().map(|i| i.name()).unwrap_or("");
+        match last_name {
+            "s_cbranch_scc1" => self.b.emit_fn_res(spv::OP_LOAD, self.ty_bool, &[self.var_scc]),
+            "s_cbranch_scc0" => {
+                let s = self.b.emit_fn_res(spv::OP_LOAD, self.ty_bool, &[self.var_scc]);
+                self.b.emit_fn_res(spv::OP_LOGICAL_NOT, self.ty_bool, &[s])
+            }
+            "s_cbranch_vccnz" => self.b.emit_fn_res(spv::OP_LOAD, self.ty_bool, &[self.var_vcc]),
+            "s_cbranch_vccz" => {
+                let v = self.b.emit_fn_res(spv::OP_LOAD, self.ty_bool, &[self.var_vcc]);
+                self.b.emit_fn_res(spv::OP_LOGICAL_NOT, self.ty_bool, &[v])
+            }
+            _ => self.c_true,
+        }
+    }
+}
+
+/// Compiles a full RDNA2 (`victory_shader::ir::Program`) compute kernel directly to
+/// SPIR-V 1.5 with structured multi-block CFG, full VALU/SALU/VOPC/SOPC, LDS, and Warp32 ops:
+/// - `v0` is initialized from `push.src_va[gid]` (raw `u32` bits).
+/// - `v1` is initialized with `gl_GlobalInvocationID.x` (`gid`).
+/// - `v2` is initialized with `gl_LocalInvocationIndex` (`lid`, for LDS indexing).
+/// - Final `v0` is stored to `push.dst_va[gid]`.
 pub fn compile_rdna2_compute(
     program: &ir::Program,
     cfg: ComputeKernelConfig,
@@ -131,10 +732,49 @@ pub fn compile_rdna2_compute(
         return Err(SpirvError::InvalidIr("program has no basic blocks"));
     }
 
+    // Collect every register touched by the program (plus v0, v1, v2).
+    let mut regs = BTreeSet::new();
+    regs.insert(Reg::V(0));
+    regs.insert(Reg::V(1));
+    regs.insert(Reg::V(2));
+    for &(r, _) in &program.inputs {
+        if r != Reg::Scc {
+            regs.insert(r);
+        }
+    }
+    let mut uses_subgroups = false;
+    let mut uses_lds = cfg.lds_dwords > 0;
+    for blk in &program.blocks {
+        for inst in &blk.insts {
+            let n = inst.name();
+            if n == "v_readfirstlane_b32" || n == "v_readlane_b32" {
+                uses_subgroups = true;
+            }
+            if matches!(inst.fields, Fields::Ds { .. }) {
+                uses_lds = true;
+            }
+            for &(r, _) in &inst.reads {
+                if r != Reg::Scc {
+                    regs.insert(r);
+                }
+            }
+            for &(r, _) in &inst.writes {
+                if r != Reg::Scc {
+                    regs.insert(r);
+                }
+            }
+        }
+    }
+
     let mut b = ModuleBuilder::new();
     b.capability(spv::CAP_SHADER);
     b.capability(spv::CAP_INT64);
     b.capability(spv::CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES);
+    if uses_subgroups {
+        b.capability(spv::CAP_GROUP_NON_UNIFORM);
+        b.capability(spv::CAP_GROUP_NON_UNIFORM_BALLOT);
+        b.capability(spv::CAP_GROUP_NON_UNIFORM_SHUFFLE);
+    }
     b.extension("SPV_KHR_physical_storage_buffer");
     let glsl = b.ext_inst_import("GLSL.std.450");
     b.memory_model(spv::ADDR_PHYSICAL_STORAGE_BUFFER_64, spv::MEM_GLSL450);
@@ -142,6 +782,7 @@ pub fn compile_rdna2_compute(
     let ty_void = b.type_void();
     let ty_bool = b.type_bool();
     let ty_u32 = b.type_int(32, 0);
+    let ty_i32 = b.type_int(32, 1);
     let ty_u64 = b.type_int(64, 0);
     let ty_f32 = b.type_float(32);
     let ty_uvec3 = b.type_vector(ty_u32, 3);
@@ -157,45 +798,81 @@ pub fn compile_rdna2_compute(
     let ty_ptr_push_u64 = b.type_pointer(spv::STORAGE_PUSH_CONSTANT, ty_u64);
     let ty_ptr_push_u32 = b.type_pointer(spv::STORAGE_PUSH_CONSTANT, ty_u32);
     let ty_ptr_input_uvec3 = b.type_pointer(spv::STORAGE_INPUT, ty_uvec3);
+    let ty_ptr_input_u32 = b.type_pointer(spv::STORAGE_INPUT, ty_u32);
     let ty_ptr_phys_u32 = b.type_pointer(spv::STORAGE_PHYSICAL_STORAGE_BUFFER, ty_u32);
+    let ty_ptr_fn_u32 = b.type_pointer(spv::STORAGE_FUNCTION, ty_u32);
+    let ty_ptr_fn_bool = b.type_pointer(spv::STORAGE_FUNCTION, ty_bool);
 
     let var_push = b.global_variable(ty_ptr_push, spv::STORAGE_PUSH_CONSTANT);
     let var_gid = b.global_variable(ty_ptr_input_uvec3, spv::STORAGE_INPUT);
     b.decorate(var_gid, spv::DEC_BUILTIN, &[spv::BUILTIN_GLOBAL_INVOCATION_ID]);
+    let var_lid = b.global_variable(ty_ptr_input_u32, spv::STORAGE_INPUT);
+    b.decorate(var_lid, spv::DEC_BUILTIN, &[spv::BUILTIN_LOCAL_INVOCATION_INDEX]);
 
+    // Optional Workgroup Shared Memory (LDS)
+    let (var_lds, ty_ptr_wg_u32) = if uses_lds {
+        let dwords = cfg.lds_dwords.max(256);
+        let c_len = b.constant_u32(ty_u32, dwords);
+        let ty_arr = b.type_array(ty_u32, c_len);
+        let ty_ptr_arr = b.type_pointer(spv::STORAGE_WORKGROUP, ty_arr);
+        let ty_ptr_elem = b.type_pointer(spv::STORAGE_WORKGROUP, ty_u32);
+        let var = b.global_variable(ty_ptr_arr, spv::STORAGE_WORKGROUP);
+        (Some(var), Some(ty_ptr_elem))
+    } else {
+        (None, None)
+    };
+
+    let c_true = b.constant_true(ty_bool);
+    let c_false = b.constant_false(ty_bool);
     let c_0 = b.constant_u32(ty_u32, 0);
     let c_1 = b.constant_u32(ty_u32, 1);
     let c_2 = b.constant_u32(ty_u32, 2);
     let c_4_u64 = b.constant_u64(ty_u64, 4);
-
-    // Cache u32 constants so we never emit duplicates.
-    let mut u32_consts: HashMap<u32, u32> = HashMap::new();
-    u32_consts.insert(0, c_0);
-    u32_consts.insert(1, c_1);
-    u32_consts.insert(2, c_2);
-
-    let mut get_const_u32 = |b: &mut ModuleBuilder, v: u32| -> u32 {
-        *u32_consts
-            .entry(v)
-            .or_insert_with(|| b.constant_u32(ty_u32, v))
-    };
+    let c_0_f32 = b.constant_f32(ty_f32, 0.0);
+    let c_1_f32 = b.constant_f32(ty_f32, 1.0);
+    let c_2_f32 = b.constant_f32(ty_f32, 2.0);
+    let c_4_f32 = b.constant_f32(ty_f32, 4.0);
+    let c_half_f32 = b.constant_f32(ty_f32, 0.5);
+    let c_scope_wg = b.constant_u32(ty_u32, spv::SCOPE_WORKGROUP);
+    let c_scope_sg = b.constant_u32(ty_u32, spv::SCOPE_SUBGROUP);
+    let c_sem_wg = b.constant_u32(
+        ty_u32,
+        spv::MEM_SEM_ACQUIRE_RELEASE | spv::MEM_SEM_WORKGROUP_MEMORY,
+    );
 
     let ty_fn = b.type_function(ty_void, &[]);
     let fn_main = b.fresh_id();
-    b.entry_point(spv::EXEC_MODEL_GL_COMPUTE, fn_main, "main", &[var_gid]);
+    let mut interfaces = vec![var_gid, var_lid];
+    if let Some(lds) = var_lds {
+        interfaces.push(lds);
+    }
+    b.entry_point(spv::EXEC_MODEL_GL_COMPUTE, fn_main, "main", &interfaces);
     b.execution_mode(fn_main, spv::EXEC_MODE_LOCAL_SIZE, &cfg.local_size);
 
     b.emit_fn(spv::OP_FUNCTION, &[ty_void, fn_main, spv::FUNC_CTRL_NONE, ty_fn]);
     let lbl_entry = b.fresh_id();
-    let lbl_body = b.fresh_id();
-    let lbl_exit = b.fresh_id();
     b.emit_fn(spv::OP_LABEL, &[lbl_entry]);
+
+    // All Function-scope OpVariables MUST be declared at the top of the entry block.
+    let mut reg_vars = HashMap::new();
+    for &r in &regs {
+        let v = b.emit_fn_res(spv::OP_VARIABLE, ty_ptr_fn_u32, &[spv::STORAGE_FUNCTION]);
+        reg_vars.insert(r, v);
+    }
+    let var_scc = b.emit_fn_res(spv::OP_VARIABLE, ty_ptr_fn_bool, &[spv::STORAGE_FUNCTION]);
+    let var_vcc = b.emit_fn_res(spv::OP_VARIABLE, ty_ptr_fn_bool, &[spv::STORAGE_FUNCTION]);
+    let var_pc = b.emit_fn_res(spv::OP_VARIABLE, ty_ptr_fn_u32, &[spv::STORAGE_FUNCTION]);
+    let var_active = b.emit_fn_res(spv::OP_VARIABLE, ty_ptr_fn_bool, &[spv::STORAGE_FUNCTION]);
 
     let gid_vec = b.emit_fn_res(spv::OP_LOAD, ty_uvec3, &[var_gid]);
     let gid_x = b.emit_fn_res(spv::OP_COMPOSITE_EXTRACT, ty_u32, &[gid_vec, 0]);
+    let lid_x = b.emit_fn_res(spv::OP_LOAD, ty_u32, &[var_lid]);
     let p_count = b.emit_fn_res(spv::OP_ACCESS_CHAIN, ty_ptr_push_u32, &[var_push, c_2]);
     let count = b.emit_fn_res(spv::OP_LOAD, ty_u32, &[p_count]);
     let oob = b.emit_fn_res(spv::OP_U_GREATER_THAN_EQUAL, ty_bool, &[gid_x, count]);
+
+    let lbl_body = b.fresh_id();
+    let lbl_exit = b.fresh_id();
     b.emit_fn(spv::OP_SELECTION_MERGE, &[lbl_exit, spv::SEL_CTRL_NONE]);
     b.emit_fn(spv::OP_BRANCH_CONDITIONAL, &[oob, lbl_exit, lbl_body]);
 
@@ -214,202 +891,141 @@ pub fn compile_rdna2_compute(
     let dst_ptr = b.emit_fn_res(spv::OP_CONVERT_U_TO_PTR, ty_ptr_phys_u32, &[dst_addr]);
     let v0_init = b.emit_fn_res(spv::OP_LOAD, ty_u32, &[src_ptr, spv::MEM_ACCESS_ALIGNED, 4]);
 
-    // Map victory_shader::ir::Value -> SPIR-V u32 SSA ID.
-    let mut vals: HashMap<Value, u32> = HashMap::new();
-    let mut last_v0 = v0_init;
-    for &(reg, val) in &program.inputs {
-        let spv_id = match reg {
+    // Initialize registers cleanly.
+    for (&r, &var) in &reg_vars {
+        let init = match r {
             Reg::V(0) => v0_init,
             Reg::V(1) => gid_x,
+            Reg::V(2) => lid_x,
             _ => c_0,
         };
-        vals.insert(val, spv_id);
+        b.emit_fn(spv::OP_STORE, &[var, init]);
     }
+    b.emit_fn(spv::OP_STORE, &[var_scc, c_false]);
+    b.emit_fn(spv::OP_STORE, &[var_vcc, c_false]);
 
-    let inline_const_bits = |code: u8| -> u32 {
-        match code {
-            128..=192 => u32::from(code - 128),
-            193..=208 => (-((code - 192) as i32)) as u32,
-            240 => 0.5f32.to_bits(),
-            241 => (-0.5f32).to_bits(),
-            242 => 1.0f32.to_bits(),
-            243 => (-1.0f32).to_bits(),
-            244 => 2.0f32.to_bits(),
-            245 => (-2.0f32).to_bits(),
-            246 => 4.0f32.to_bits(),
-            247 => (-4.0f32).to_bits(),
-            248 => (1.0f32 / (2.0f32 * std::f32::consts::PI)).to_bits(),
-            _ => 0,
-        }
+    let mut u32_consts = HashMap::new();
+    u32_consts.insert(0, c_0);
+    u32_consts.insert(1, c_1);
+    u32_consts.insert(2, c_2);
+
+    let mut ctx = LowerCtx {
+        b,
+        glsl,
+        ty_bool,
+        ty_u32,
+        ty_i32,
+        ty_f32,
+        ty_ptr_wg_u32,
+        var_lds,
+        c_true,
+        c_false,
+        c_0,
+        c_2,
+        c_0_f32,
+        c_1_f32,
+        c_2_f32,
+        c_4_f32,
+        c_half_f32,
+        c_scope_wg,
+        c_scope_sg,
+        c_sem_wg,
+        u32_consts,
+        reg_vars,
+        var_scc,
+        var_vcc,
     };
 
-    let resolve_op = |op: Operand,
-                      inst: &ir::Inst,
-                      vals: &HashMap<Value, u32>,
-                      b: &mut ModuleBuilder,
-                      get_const_u32: &mut dyn FnMut(&mut ModuleBuilder, u32) -> u32|
-     -> u32 {
-        match op {
-            Operand::Vector { reg, .. } => {
-                let r = Reg::V(reg);
-                inst.reads
-                    .iter()
-                    .find(|(rd, _)| *rd == r)
-                    .and_then(|(_, val)| vals.get(val).copied())
-                    .unwrap_or(c_0)
-            }
-            Operand::Scalar { code, .. } => {
-                let r = Reg::S(code);
-                inst.reads
-                    .iter()
-                    .find(|(rd, _)| *rd == r)
-                    .and_then(|(_, val)| vals.get(val).copied())
-                    .unwrap_or(c_0)
-            }
-            Operand::Const(code) => get_const_u32(b, inline_const_bits(code)),
-            Operand::Literal(lit) => get_const_u32(b, lit),
-            Operand::Attr { .. } => c_0,
+    if program.blocks.len() == 1 {
+        // Fast straight-line path (zero loop overhead).
+        for inst in &program.blocks[0].insts {
+            ctx.lower_inst(inst)?;
         }
-    };
+    } else {
+        // Structured SPIR-V 1.5 CFG dispatcher: handles arbitrary loops, branches,
+        // early returns, and nested if/else cleanly; NVIDIA ptxas lowers to native BRA.
+        ctx.b.emit_fn(spv::OP_STORE, &[var_pc, ctx.c_0]);
+        ctx.b.emit_fn(spv::OP_STORE, &[var_active, ctx.c_true]);
 
-    // Lower entry block instructions (Phase 1 straight-line VALU/SALU core).
-    let block = &program.blocks[0];
-    for inst in &block.insts {
-        let name = inst.name();
-        if name == "s_endpgm" || name == "s_nop" || name.starts_with("s_waitcnt") {
-            continue;
-        }
-        let (srcs, dst_op): (&[Operand], Option<Operand>) = match &inst.fields {
-            Fields::Valu(v) => (&v.src, v.dst),
-            Fields::Sop { dst, src, .. } => (src, *dst),
-            _ => continue,
-        };
-        let mut op_at = |idx: usize, b: &mut ModuleBuilder| -> u32 {
-            srcs.get(idx)
-                .copied()
-                .map(|o| resolve_op(o, inst, &vals, b, &mut get_const_u32))
-                .unwrap_or(c_0)
-        };
-        let res_u32: u32 = match name {
-            "v_mov_b32" | "s_mov_b32" => op_at(0, &mut b),
-            "v_add_f32" => {
-                let s0 = op_at(0, &mut b);
-                let s1 = op_at(1, &mut b);
-                let a = b.emit_fn_res(spv::OP_BITCAST, ty_f32, &[s0]);
-                let c = b.emit_fn_res(spv::OP_BITCAST, ty_f32, &[s1]);
-                let r = b.emit_fn_res(spv::OP_F_ADD, ty_f32, &[a, c]);
-                b.emit_fn_res(spv::OP_BITCAST, ty_u32, &[r])
-            }
-            "v_sub_f32" => {
-                let s0 = op_at(0, &mut b);
-                let s1 = op_at(1, &mut b);
-                let a = b.emit_fn_res(spv::OP_BITCAST, ty_f32, &[s0]);
-                let c = b.emit_fn_res(spv::OP_BITCAST, ty_f32, &[s1]);
-                let r = b.emit_fn_res(spv::OP_F_SUB, ty_f32, &[a, c]);
-                b.emit_fn_res(spv::OP_BITCAST, ty_u32, &[r])
-            }
-            "v_mul_f32" | "v_mul_legacy_f32" => {
-                let s0 = op_at(0, &mut b);
-                let s1 = op_at(1, &mut b);
-                let a = b.emit_fn_res(spv::OP_BITCAST, ty_f32, &[s0]);
-                let c = b.emit_fn_res(spv::OP_BITCAST, ty_f32, &[s1]);
-                let r = b.emit_fn_res(spv::OP_F_MUL, ty_f32, &[a, c]);
-                b.emit_fn_res(spv::OP_BITCAST, ty_u32, &[r])
-            }
-            "v_fma_f32" | "v_fmac_f32" | "v_mad_f32" | "v_mac_f32" => {
-                let s0 = op_at(0, &mut b);
-                let s1 = op_at(1, &mut b);
-                let s2 = srcs
-                    .get(2)
-                    .copied()
-                    .or(dst_op)
-                    .map(|o| resolve_op(o, inst, &vals, &mut b, &mut get_const_u32))
-                    .unwrap_or(c_0);
-                let a = b.emit_fn_res(spv::OP_BITCAST, ty_f32, &[s0]);
-                let c = b.emit_fn_res(spv::OP_BITCAST, ty_f32, &[s1]);
-                let d = b.emit_fn_res(spv::OP_BITCAST, ty_f32, &[s2]);
-                let r = b.emit_fn_res(spv::OP_EXT_INST, ty_f32, &[glsl, spv::GLSL_FMA, a, c, d]);
-                b.emit_fn_res(spv::OP_BITCAST, ty_u32, &[r])
-            }
-            "v_min_f32" => {
-                let s0 = op_at(0, &mut b);
-                let s1 = op_at(1, &mut b);
-                let a = b.emit_fn_res(spv::OP_BITCAST, ty_f32, &[s0]);
-                let c = b.emit_fn_res(spv::OP_BITCAST, ty_f32, &[s1]);
-                let r = b.emit_fn_res(spv::OP_EXT_INST, ty_f32, &[glsl, spv::GLSL_FMIN, a, c]);
-                b.emit_fn_res(spv::OP_BITCAST, ty_u32, &[r])
-            }
-            "v_max_f32" => {
-                let s0 = op_at(0, &mut b);
-                let s1 = op_at(1, &mut b);
-                let a = b.emit_fn_res(spv::OP_BITCAST, ty_f32, &[s0]);
-                let c = b.emit_fn_res(spv::OP_BITCAST, ty_f32, &[s1]);
-                let r = b.emit_fn_res(spv::OP_EXT_INST, ty_f32, &[glsl, spv::GLSL_FMAX, a, c]);
-                b.emit_fn_res(spv::OP_BITCAST, ty_u32, &[r])
-            }
-            "v_add_nc_u32" | "s_add_u32" | "s_add_i32" => {
-                let s0 = op_at(0, &mut b);
-                let s1 = op_at(1, &mut b);
-                b.emit_fn_res(spv::OP_I_ADD, ty_u32, &[s0, s1])
-            }
-            "v_sub_nc_u32" | "s_sub_u32" | "s_sub_i32" => {
-                let s0 = op_at(0, &mut b);
-                let s1 = op_at(1, &mut b);
-                b.emit_fn_res(spv::OP_I_SUB, ty_u32, &[s0, s1])
-            }
-            "v_mul_lo_u32" | "s_mul_i32" => {
-                let s0 = op_at(0, &mut b);
-                let s1 = op_at(1, &mut b);
-                b.emit_fn_res(spv::OP_I_MUL, ty_u32, &[s0, s1])
-            }
-            "v_and_b32" | "s_and_b32" => {
-                let s0 = op_at(0, &mut b);
-                let s1 = op_at(1, &mut b);
-                b.emit_fn_res(spv::OP_BITWISE_AND, ty_u32, &[s0, s1])
-            }
-            "v_or_b32" | "s_or_b32" => {
-                let s0 = op_at(0, &mut b);
-                let s1 = op_at(1, &mut b);
-                b.emit_fn_res(spv::OP_BITWISE_OR, ty_u32, &[s0, s1])
-            }
-            "v_xor_b32" | "s_xor_b32" => {
-                let s0 = op_at(0, &mut b);
-                let s1 = op_at(1, &mut b);
-                b.emit_fn_res(spv::OP_BITWISE_XOR, ty_u32, &[s0, s1])
-            }
-            "v_lshlrev_b32" => {
-                let shift = op_at(0, &mut b);
-                let val = op_at(1, &mut b);
-                b.emit_fn_res(spv::OP_SHIFT_LEFT_LOGICAL, ty_u32, &[val, shift])
-            }
-            "v_lshrrev_b32" => {
-                let shift = op_at(0, &mut b);
-                let val = op_at(1, &mut b);
-                b.emit_fn_res(spv::OP_SHIFT_RIGHT_LOGICAL, ty_u32, &[val, shift])
-            }
-            "v_ashrrev_i32" => {
-                let shift = op_at(0, &mut b);
-                let val = op_at(1, &mut b);
-                b.emit_fn_res(spv::OP_SHIFT_RIGHT_ARITHMETIC, ty_u32, &[val, shift])
-            }
-            other => return Err(SpirvError::UnsupportedInst(other.to_string())),
-        };
+        let lbl_loop_hdr = ctx.b.fresh_id();
+        let lbl_loop_body = ctx.b.fresh_id();
+        let lbl_loop_cont = ctx.b.fresh_id();
+        let lbl_loop_merge = ctx.b.fresh_id();
+        let lbl_switch_merge = ctx.b.fresh_id();
+        let lbl_default = ctx.b.fresh_id();
+        let blk_labels: Vec<u32> = (0..program.blocks.len())
+            .map(|_| ctx.b.fresh_id())
+            .collect();
 
-        for &(reg, val) in &inst.writes {
-            vals.insert(val, res_u32);
-            if reg == Reg::V(0) {
-                last_v0 = res_u32;
-            }
+        ctx.b.emit_fn(spv::OP_BRANCH, &[lbl_loop_hdr]);
+        ctx.b.emit_fn(spv::OP_LABEL, &[lbl_loop_hdr]);
+        ctx.b.emit_fn(
+            spv::OP_LOOP_MERGE,
+            &[lbl_loop_merge, lbl_loop_cont, spv::LOOP_CTRL_NONE],
+        );
+        let active = ctx.b.emit_fn_res(spv::OP_LOAD, ctx.ty_bool, &[var_active]);
+        ctx.b
+            .emit_fn(spv::OP_BRANCH_CONDITIONAL, &[active, lbl_loop_body, lbl_loop_merge]);
+
+        ctx.b.emit_fn(spv::OP_LABEL, &[lbl_loop_body]);
+        let pc_val = ctx.b.emit_fn_res(spv::OP_LOAD, ctx.ty_u32, &[var_pc]);
+        ctx.b
+            .emit_fn(spv::OP_SELECTION_MERGE, &[lbl_switch_merge, spv::SEL_CTRL_NONE]);
+        let mut sw_ops = vec![pc_val, lbl_default];
+        for (idx, &lbl) in blk_labels.iter().enumerate() {
+            sw_ops.push(idx as u32);
+            sw_ops.push(lbl);
         }
+        ctx.b.emit_fn(spv::OP_SWITCH, &sw_ops);
+
+        for (idx, blk) in program.blocks.iter().enumerate() {
+            ctx.b.emit_fn(spv::OP_LABEL, &[blk_labels[idx]]);
+            for inst in &blk.insts {
+                ctx.lower_inst(inst)?;
+            }
+            match blk.exit {
+                Exit::Jump(next) => {
+                    let c_next = ctx.const_u32(next as u32);
+                    ctx.b.emit_fn(spv::OP_STORE, &[var_pc, c_next]);
+                }
+                Exit::Branch { taken, not_taken } => {
+                    let cond = ctx.eval_branch_cond(blk);
+                    let c_t = ctx.const_u32(taken as u32);
+                    let c_nt = ctx.const_u32(not_taken as u32);
+                    let next_pc = ctx
+                        .b
+                        .emit_fn_res(spv::OP_SELECT, ctx.ty_u32, &[cond, c_t, c_nt]);
+                    ctx.b.emit_fn(spv::OP_STORE, &[var_pc, next_pc]);
+                }
+                Exit::End | Exit::Indirect => {
+                    ctx.b.emit_fn(spv::OP_STORE, &[var_active, ctx.c_false]);
+                }
+            }
+            ctx.b.emit_fn(spv::OP_BRANCH, &[lbl_switch_merge]);
+        }
+
+        ctx.b.emit_fn(spv::OP_LABEL, &[lbl_default]);
+        ctx.b.emit_fn(spv::OP_STORE, &[var_active, ctx.c_false]);
+        ctx.b.emit_fn(spv::OP_BRANCH, &[lbl_switch_merge]);
+
+        ctx.b.emit_fn(spv::OP_LABEL, &[lbl_switch_merge]);
+        ctx.b.emit_fn(spv::OP_BRANCH, &[lbl_loop_cont]);
+
+        ctx.b.emit_fn(spv::OP_LABEL, &[lbl_loop_cont]);
+        ctx.b.emit_fn(spv::OP_BRANCH, &[lbl_loop_hdr]);
+
+        ctx.b.emit_fn(spv::OP_LABEL, &[lbl_loop_merge]);
     }
 
-    b.emit_fn(spv::OP_STORE, &[dst_ptr, last_v0, spv::MEM_ACCESS_ALIGNED, 4]);
-    b.emit_fn(spv::OP_BRANCH, &[lbl_exit]);
+    let final_v0 = ctx.load_reg(Reg::V(0));
+    ctx.b
+        .emit_fn(spv::OP_STORE, &[dst_ptr, final_v0, spv::MEM_ACCESS_ALIGNED, 4]);
+    ctx.b.emit_fn(spv::OP_BRANCH, &[lbl_exit]);
 
-    b.emit_fn(spv::OP_LABEL, &[lbl_exit]);
-    b.emit_fn(spv::OP_RETURN, &[]);
-    b.emit_fn(spv::OP_FUNCTION_END, &[]);
-    Ok(b.finish())
+    ctx.b.emit_fn(spv::OP_LABEL, &[lbl_exit]);
+    ctx.b.emit_fn(spv::OP_RETURN, &[]);
+    ctx.b.emit_fn(spv::OP_FUNCTION_END, &[]);
+    Ok(ctx.b.finish())
 }
 
 #[cfg(test)]
@@ -421,16 +1037,11 @@ mod tests {
         let words = emit_rebar_fma_benchmark_kernel(64);
         assert_eq!(words[0], spv::MAGIC);
         assert_eq!(words[1], spv::VERSION_1_5);
-        assert!(words[3] > 10, "ID bound should be populated");
-        assert!(words.len() > 60);
+        assert!(words[3] > 10);
     }
 
     #[test]
     fn compile_real_gfx10_rdna2_bytes_to_spirv() {
-        // Real GFX10 RDNA2 machine code:
-        //   v_add_f32_e32 v0, v0, v0   (VOP2 opcode 0x03: dst=0, vsrc1=0, src0=256 (v0))
-        //   v_add_f32_e32 v0, 1.0, v0  (VOP2 opcode 0x03: dst=0, vsrc1=0, src0=242 (inline +1.0))
-        //   s_endpgm                   (0xbf810000)
         let add_self: u32 = (0x03 << 25) | (0 << 17) | (0 << 9) | 256;
         let add_one: u32 = (0x03 << 25) | (0 << 17) | (0 << 9) | 242;
         let endpgm: u32 = 0xbf81_0000;

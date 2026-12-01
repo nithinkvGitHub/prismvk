@@ -173,3 +173,159 @@ fn sparse_64kb_virtual_texture_pool_binds_on_rtx5070() {
     assert_eq!(pool.free_tile_count(), 256);
     println!("Sparse 64 KB virtual texture pool (4096x4096) bind PASS!");
 }
+
+#[test]
+fn rdna2_loop_cfg_executes_bit_exact_on_rtx5070() {
+    let ctx = VkContext::new("victory-vk-cfg-test").expect("Vulkan 1.4 context");
+    let arena = RebarArena::new(&ctx, 4 * 1024 * 1024).expect("ReBAR arena");
+
+    // Real GFX10 RDNA2 multi-block loop:
+    //   0x00: s_mov_b32 s0, 4          (SOP1 op=0x03, sdst=0, src0=132 (inline 4))
+    //   0x04: v_add_f32_e32 v0, 1.0, v0 (loop body: v0 += 1.0)
+    //   0x08: s_sub_u32 s0, s0, 1      (SOP2 op=0x01, sdst=0, ssrc1=129 (1), ssrc0=0)
+    //   0x0c: s_cmp_lg_u32 s0, 0       (SOPC op=0x01, ssrc1=128 (0), ssrc0=0 -> scc = s0 != 0)
+    //   0x10: s_cbranch_scc1 -4        (SOPP op=0x05, simm16=-4 dwords -> back to 0x04)
+    //   0x14: s_endpgm
+    let insts: [u32; 6] = [
+        0xbe80_0384,
+        (0x03 << 25) | (0 << 17) | (0 << 9) | 242,
+        0x8080_8100,
+        0xbf01_8000,
+        0xbf85_fffc,
+        0xbf81_0000,
+    ];
+    let mut code = Vec::new();
+    for w in insts {
+        code.extend_from_slice(&w.to_le_bytes());
+    }
+
+    let prog = victory_shader::ir::build(&code, false, 4).expect("RDNA2 loop decode -> IR");
+    assert!(prog.blocks.len() >= 2, "expected multi-block loop CFG, got {}", prog.blocks.len());
+
+    let spirv = compile_rdna2_compute(&prog, ComputeKernelConfig::default())
+        .expect("RDNA2 loop IR -> SPIR-V 1.5");
+    let pipe = ComputePipeline::from_spirv(
+        &ctx,
+        &spirv,
+        "main",
+        std::mem::size_of::<ComputePushArgs>() as u32,
+    )
+    .expect("RTX 5070 loop SPIR-V pipeline");
+
+    let count = 4096usize;
+    let mut src = arena.alloc((count * 4) as u64, 256).expect("src");
+    let dst = arena.alloc((count * 4) as u64, 256).expect("dst");
+    unsafe {
+        let s = src.as_slice_mut::<f32>(count);
+        for (i, v) in s.iter_mut().enumerate() {
+            *v = (i as f32) * 0.5;
+        }
+    }
+
+    let mut ring = CommandRing::new(&ctx, ctx.queues.async_compute, ctx.compute_queue, 2).expect("ring");
+    let cmd = ring.begin().expect("begin");
+    let args = ComputePushArgs {
+        src_va: src.gpu_va,
+        dst_va: dst.gpu_va,
+        count: count as u32,
+        flags: 0,
+    };
+    pipe.record_dispatch(cmd, &args, (count as u32 + 63) / 64, 1, 1);
+    let mut barriers = BarrierBatch::new();
+    barriers.push_compute_to_host_barrier();
+    barriers.flush(&ctx.device, cmd);
+    let done = ring.submit(None).expect("submit");
+    ctx.wait_timeline(done, u64::MAX).expect("wait");
+
+    unsafe {
+        let out = dst.as_slice::<f32>(count);
+        for i in 0..count {
+            let expected = (i as f32) * 0.5 + 4.0;
+            assert_eq!(out[i].to_bits(), expected.to_bits(), "loop mismatch at {i}");
+        }
+    }
+    println!("RDNA2 Multi-Block Loop CFG -> SPIR-V 1.5 -> RTX 5070: 4096/4096 bit-exact PASS!");
+}
+
+#[test]
+fn rdna2_lds_shared_memory_barrier_on_rtx5070() {
+    let ctx = VkContext::new("victory-vk-lds-test").expect("Vulkan 1.4 context");
+    let arena = RebarArena::new(&ctx, 4 * 1024 * 1024).expect("ReBAR arena");
+
+    // Real GFX10 RDNA2 LDS workgroup lane-reversal (v2 = LocalInvocationIndex 0..63):
+    //   v_lshlrev_b32 v3, 2, v2          ; write_addr = lid * 4
+    //   ds_write_b32 v3, v0              ; LDS[lid] = v0
+    //   s_barrier                        ; OpControlBarrier(Workgroup)
+    //   v_xor_b32 v4, 63, v2             ; rev_lid = 63 ^ lid
+    //   v_lshlrev_b32 v4, 2, v4          ; read_addr = rev_lid * 4
+    //   ds_read_b32 v0, v4               ; v0 = LDS[63 - lid]
+    //   s_endpgm
+    // VOP2 encodings: v_lshlrev_b32 (op=0x1a), v_xor_b32 (op=0x1d)
+    let shl_write: u32 = (0x1a << 25) | (3 << 17) | (2 << 9) | (128 + 2);
+    let ds_write_w0: u32 = (0x36 << 26) | (0x0d << 18);
+    let ds_write_w1: u32 = (0 << 24) | (0 << 16) | (0 << 8) | 3; // data0=v0, addr=v3
+    let s_barrier: u32 = 0xbf8a_0000;
+    let xor_rev: u32 = (0x1d << 25) | (4 << 17) | (2 << 9) | (128 + 63);
+    let shl_read: u32 = (0x1a << 25) | (4 << 17) | (4 << 9) | (128 + 2);
+    let ds_read_w0: u32 = (0x36 << 26) | (0x36 << 18);
+    let ds_read_w1: u32 = (0 << 24) | 4; // vdst=v0, addr=v4
+    let endpgm: u32 = 0xbf81_0000;
+
+    let mut code = Vec::new();
+    for w in [
+        shl_write, ds_write_w0, ds_write_w1, s_barrier, xor_rev, shl_read, ds_read_w0, ds_read_w1,
+        endpgm,
+    ] {
+        code.extend_from_slice(&w.to_le_bytes());
+    }
+
+    let prog = victory_shader::ir::build(&code, false, 8).expect("RDNA2 LDS decode -> IR");
+    let cfg = ComputeKernelConfig {
+        local_size: [64, 1, 1],
+        lds_dwords: 64,
+    };
+    let spirv = compile_rdna2_compute(&prog, cfg).expect("RDNA2 LDS -> SPIR-V 1.5");
+    let pipe = ComputePipeline::from_spirv(
+        &ctx,
+        &spirv,
+        "main",
+        std::mem::size_of::<ComputePushArgs>() as u32,
+    )
+    .expect("RTX 5070 LDS SPIR-V pipeline");
+
+    let count = 256usize; // 4 workgroups of 64 lanes
+    let mut src = arena.alloc((count * 4) as u64, 256).expect("src");
+    let dst = arena.alloc((count * 4) as u64, 256).expect("dst");
+    unsafe {
+        let s = src.as_slice_mut::<u32>(count);
+        for (i, v) in s.iter_mut().enumerate() {
+            *v = 0x1000_0000 + i as u32;
+        }
+    }
+
+    let mut ring = CommandRing::new(&ctx, ctx.queues.async_compute, ctx.compute_queue, 2).expect("ring");
+    let cmd = ring.begin().expect("begin");
+    let args = ComputePushArgs {
+        src_va: src.gpu_va,
+        dst_va: dst.gpu_va,
+        count: count as u32,
+        flags: 0,
+    };
+    pipe.record_dispatch(cmd, &args, (count as u32) / 64, 1, 1);
+    let mut barriers = BarrierBatch::new();
+    barriers.push_compute_to_host_barrier();
+    barriers.flush(&ctx.device, cmd);
+    let done = ring.submit(None).expect("submit");
+    ctx.wait_timeline(done, u64::MAX).expect("wait");
+
+    unsafe {
+        let out = dst.as_slice::<u32>(count);
+        for i in 0..count {
+            let group_base = i & !63;
+            let rev_lane = 63 - (i & 63);
+            let expected = 0x1000_0000 + (group_base + rev_lane) as u32;
+            assert_eq!(out[i], expected, "LDS lane-exchange mismatch at {i}");
+        }
+    }
+    println!("RDNA2 LDS (ds_write_b32 + s_barrier + ds_read_b32) -> RTX 5070: 256/256 PASS!");
+}
