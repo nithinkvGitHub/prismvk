@@ -23,6 +23,11 @@ pub struct RebarAllocation {
     pub gpu_va: u64,
 }
 
+// SAFETY: `RebarAllocation` is a descriptor into persistently mapped coherent ReBAR VRAM;
+// callers synchronize GPU/CPU access via timeline semaphores and external locks.
+unsafe impl Send for RebarAllocation {}
+unsafe impl Sync for RebarAllocation {}
+
 impl RebarAllocation {
     /// Returns a typed slice view over the persistently mapped ReBAR VRAM.
     ///

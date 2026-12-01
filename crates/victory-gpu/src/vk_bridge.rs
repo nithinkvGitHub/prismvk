@@ -1,0 +1,145 @@
+//! Live Vulkan 1.4 (`victory-vk`) + Direct RDNA2→SPIR-V (`victory-spirv`) Bridge.
+//!
+//! Activated only when `VICTORY_BACKEND=vk` or `VICTORY_SPIRV_AUDIT=1` is set in the
+//! environment (zero overhead on the default D3D12 path).
+//!
+//! Provides:
+//! - Lazy `VkHost` singleton initialization on the RTX 5070 (ReBAR + Async Compute +
+//!   Descriptor Buffer + 64 KB Sparse Pool + GPU Detiler).
+//! - Live real-game Xbox DXBC/XDAT → SPIR-V 1.5 compilation & opcode-coverage audit
+//!   so we can drive `victory-spirv` directly to 100% real-title coverage.
+
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+use tracing::info;
+use victory_spirv::{ComputeKernelConfig, SpirvError, compile_rdna2_compute};
+use victory_vk::VkHost;
+
+static AUDIT_ENABLED: OnceLock<bool> = OnceLock::new();
+static VK_HOST: OnceLock<Option<Mutex<VkHost>>> = OnceLock::new();
+static AUDIT_STATE: OnceLock<Mutex<AuditState>> = OnceLock::new();
+
+#[derive(Default)]
+struct AuditState {
+    containers_seen: usize,
+    programs_seen: usize,
+    compiled_ok: usize,
+    ir_err: usize,
+    total_compile_us: u64,
+    total_spirv_words: usize,
+    blocking_opcodes: HashMap<String, usize>,
+}
+
+/// Returns `true` when either `VICTORY_BACKEND=vk` or `VICTORY_SPIRV_AUDIT=1` is set.
+#[inline]
+pub fn is_active() -> bool {
+    *AUDIT_ENABLED.get_or_init(|| {
+        victory_vk::backend_selected()
+            || std::env::var("VICTORY_SPIRV_AUDIT")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false)
+    })
+}
+
+/// Lazily initializes the global `VkHost` singleton on the RTX 5070 when `VICTORY_BACKEND=vk`.
+pub fn ensure_vk_host() -> Option<&'static Mutex<VkHost>> {
+    VK_HOST
+        .get_or_init(|| {
+            if !victory_vk::backend_selected() {
+                return None;
+            }
+            match VkHost::new(256, 64) {
+                Ok(host) => Some(Mutex::new(host)),
+                Err(err) => {
+                    tracing::warn!(%err, "vk_bridge: VkHost init failed");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+/// Audits a live raw Xbox DXBC/XDAT shader container through `victory-spirv`, logging
+/// exact compile rate, speed, and top blocking RDNA2 opcodes every 250 containers.
+pub fn audit_xbox_shader_container(container_bytes: &[u8]) {
+    if !is_active() {
+        return;
+    }
+    let _ = ensure_vk_host();
+
+    let Ok(container) = victory_shader::Container::parse(container_bytes) else {
+        return;
+    };
+    let Some(dxil_part) = container.part(victory_shader::FourCC(*b"DXIL")) else {
+        return;
+    };
+    let Ok(progs) = victory_shader::native_programs(dxil_part.data) else {
+        return;
+    };
+    if progs.is_empty() {
+        return;
+    }
+
+    let state_lock = AUDIT_STATE.get_or_init(|| Mutex::new(AuditState::default()));
+    let mut st = state_lock.lock().unwrap_or_else(|e| e.into_inner());
+    st.containers_seen += 1;
+
+    for np in progs {
+        st.programs_seen += 1;
+        let t0 = Instant::now();
+        let prog = match victory_shader::ir::build(&np.code, np.wave64, np.vgprs.max(1)) {
+            Ok(p) => p,
+            Err(_) => {
+                st.ir_err += 1;
+                continue;
+            }
+        };
+        match compile_rdna2_compute(&prog, ComputeKernelConfig::default()) {
+            Ok(words) => {
+                st.compiled_ok += 1;
+                st.total_spirv_words += words.len();
+                st.total_compile_us += t0.elapsed().as_micros() as u64;
+            }
+            Err(SpirvError::UnsupportedInst(op)) => {
+                *st.blocking_opcodes.entry(op).or_insert(0) += 1;
+            }
+            Err(SpirvError::InvalidIr(msg)) => {
+                *st.blocking_opcodes
+                    .entry(format!("InvalidIr({msg})"))
+                    .or_insert(0) += 1;
+            }
+        }
+    }
+
+    if st.containers_seen % 250 == 0 {
+        let pct = if st.programs_seen > 0 {
+            (st.compiled_ok as f64 / st.programs_seen as f64) * 100.0
+        } else {
+            0.0
+        };
+        let avg_us = if st.compiled_ok > 0 {
+            st.total_compile_us / st.compiled_ok as u64
+        } else {
+            0
+        };
+        let mut top: Vec<(&String, &usize)> = st.blocking_opcodes.iter().collect();
+        top.sort_by(|a, b| b.1.cmp(a.1));
+        let top_str: Vec<String> = top
+            .into_iter()
+            .take(10)
+            .map(|(op, c)| format!("{op}:{c}"))
+            .collect();
+        info!(
+            containers = st.containers_seen,
+            programs = st.programs_seen,
+            compiled_ok = st.compiled_ok,
+            pct = format!("{pct:.1}%"),
+            avg_us,
+            ir_err = st.ir_err,
+            top_missing = %top_str.join(", "),
+            "victory-spirv live audit"
+        );
+    }
+}

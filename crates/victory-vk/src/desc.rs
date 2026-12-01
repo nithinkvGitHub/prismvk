@@ -33,6 +33,10 @@ pub struct DescriptorBufferHeap {
     pub sizes: DescriptorSizes,
 }
 
+// SAFETY: `DescriptorBufferHeap` holds a persistently mapped coherent ReBAR pointer;
+// callers synchronize concurrent writes via external locking (`Mutex<VkHost>`).
+unsafe impl Send for DescriptorBufferHeap {}
+
 impl DescriptorBufferHeap {
     /// Allocates a `capacity_bytes` persistently mapped ReBAR descriptor buffer in VRAM.
     pub fn new(ctx: &VkContext, capacity_bytes: u64) -> Result<Self, VkError> {

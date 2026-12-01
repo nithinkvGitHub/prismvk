@@ -33,6 +33,7 @@ pub mod screenshot;
 #[cfg(windows)]
 mod compose;
 pub mod console;
+pub mod vk_bridge;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 
