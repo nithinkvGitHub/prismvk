@@ -11396,10 +11396,29 @@ impl HostList {
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
-            fail(format_args!(
-                "a host command list (compute={}) did not close ({e}): a command recorded into it was invalid",
-                self.is_compute
-            ));
+            if self.is_compute {
+                static COMPUTE_CLOSE_FAILS: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let n = COMPUTE_CLOSE_FAILS.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 16 || n.is_multiple_of(256) {
+                    let pipes = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+                    tracing::warn!(
+                        n,
+                        error = %e,
+                        pipelines = ?*pipes,
+                        "async compute list Close() failed — resetting empty cleanly instead of crashing"
+                    );
+                }
+                let allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = unsafe { allocator.0.Reset() };
+                let _ = unsafe { self.list.Reset(&allocator.0, None) };
+                let _ = unsafe { self.list.Close() };
+            } else {
+                fail(format_args!(
+                    "a host command list (compute={}) did not close ({e}): a command recorded into it was invalid",
+                    self.is_compute
+                ));
+            }
         }
     }
 
@@ -12898,7 +12917,7 @@ impl HostList {
             .collect();
         // SAFETY: an open list and live buffers this recording left in
         // `COPY_SOURCE`.
-        unsafe { self.list.ResourceBarrier(&barriers) };
+        unsafe { crate::barstat::rb(&self.list, &barriers) };
         self.deferred().retired_uavs.extend(between);
     }
 

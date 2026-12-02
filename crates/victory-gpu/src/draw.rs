@@ -1704,6 +1704,9 @@ impl BoundTargets {
             list.keep(texture);
             host.dsv(texture, desc.as_ref())
         });
+        if list.is_compute() {
+            return;
+        }
         // SAFETY: an open list and descriptors that still name the original attachments.
         unsafe {
             list.list.OMSetRenderTargets(
@@ -2897,6 +2900,9 @@ impl State {
         // rest draw sets).
         if !p.mesh {
             list.leave_mesh();
+        }
+        if !compute && list.is_compute() {
+            return false;
         }
         self.rested(list);
         let root = p.root.as_raw() as usize;
