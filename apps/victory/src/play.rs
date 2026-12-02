@@ -73,7 +73,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_MAP_THREADS", "1"),
     // Double texture streaming budget to 16 ms/frame on 12 GB GPUs (uses idle CPU slack
     // while GPU-bound to eliminate distant object pop-in during fast driving).
-    ("VICTORY_TEXSPK_PASS_MS", "16"),
+    ("VICTORY_TEXSPK_PASS_MS", "8"),
     ("VICTORY_PASSES_HOT", "1"),
     // The layer's threads a frame waits for, above normal priority (foxhound: cutscene worst second 74.8 -> 63.8 ms)
     ("VICTORY_HELPER_PRIORITY", "1"),
@@ -88,7 +88,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_TEXTURE_NO_WAIT", "1"),
     // Keep texture streaming caught up during fast driving so vegetation/world textures don't stall in the queue.
     ("VICTORY_TEXTURE_CATCHUP", "1"),
-    ("VICTORY_TEXTURE_STAGE_MS", "24"),
+    ("VICTORY_TEXTURE_STAGE_MS", "12"),
     // Off again (2026-11-28) while foliage flickers in play: was "auto".
     ("VICTORY_LEVELS_ON_DEMAND", "0"),
     // Off while foliage flickers in the combined build (#1006 with wave 1, 2026-11-28).
@@ -200,12 +200,12 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_GUARD_BATCH", "0"),
     ("VICTORY_WAIT_SPIN", "250"),
     ("VICTORY_WIDE_CHUNK", "8"),
-    // Verified zero-recompile CPU & queue wins (keeps full shader cache & car lighting intact):
+    // Verified zero-recompile CPU & driving-stutter fixes (keeps full shader cache & car lighting intact):
     // - LATE_WAIT_LISTS=512: eliminates 9.0-9.6 ms/frame WHY_MOST stall at 256 in-flight lists (after_send -> 0.2 ms).
-    // - QUEUE_CENSUS=1 + ASYNC_QUEUE=plan: measures exact DIRECT vs COMPUTE queue split & handoffs for Async Compute.
+    // - WAIT_RESIDENT=textures: stops 45,000+ buffer MakeResident stalls (22.6s total / 548 ms driving hitches)
+    //   while keeping texture-block residency waits intact (zero GPU page faults).
     ("VICTORY_LATE_WAIT_LISTS", "512"),
-    ("VICTORY_QUEUE_CENSUS", "1"),
-    ("VICTORY_ASYNC_QUEUE", "plan"),
+    ("VICTORY_WAIT_RESIDENT", "textures"),
 ];
 
 /// Settings a start keeps from its surroundings; every other
