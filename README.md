@@ -1,6 +1,6 @@
-# PrismVK (`vk-hybrid`)
+# PrismVK (Pure D3D12)
 
-Optimized Windows NVIDIA RTX (Ada / Blackwell) build of `prismvk.exe` with CPU-agnostic multi-threaded submission pipelining, `VICTORY_LEAN_SUBMIT`, D3D12 barrier batching, smart VRAM eviction (`VICTORY_SLOT_EVICT_FOR_ROOM` + `VICTORY_SPARE_BLOCKS=2`), optional LOD/cull tuning, and the `victory-vk` Vulkan 1.4 (`RebarArena`, `CommandRing`, `VK_EXT_descriptor_buffer` `BindlessDescriptorTable`) foundation.
+Optimized Windows NVIDIA RTX (Ada / Blackwell) pure-D3D12 build of `prismvk.exe` with CPU-agnostic multi-threaded submission pipelining, `VICTORY_LEAN_SUBMIT`, D3D12 barrier batching, smart VRAM eviction (`VICTORY_SLOT_EVICT_FOR_ROOM` + `VICTORY_SPARE_BLOCKS=2`), and optional LOD/cull tuning.
 
 - **Releases**: [Latest PrismVK Release (`prismvk-windows-x64.zip`)](https://github.com/nithinkvGitHub/prismvk/releases/latest)
 - **Full Setup & Build Guide**: [SETUP_GUIDE.md](SETUP_GUIDE.md)
@@ -36,7 +36,6 @@ Measured on Windows 11, **RTX 5070 12 GB** (16 GiB ReBAR), 32 GB RAM, 1440p DLSS
 - **Fast-Driving Texture Streaming & VRAM Control**: `VICTORY_SLOT_EVICT_PERCENT=92/88`, `VICTORY_SLOT_EVICT_FOR_ROOM=1` + `VICTORY_SAMPLED_MARKS=1`, `VICTORY_TEXTURE_ROOM_PERCENT=90`, `VICTORY_TEXSPK_PASS_MS=14`, and `VICTORY_SPARE_BLOCKS=2`.
 - **D3D12 Barrier Batcher & Narrow Scopes**: Coalesces and deduplicates `ensure_state` transitions across `State::bind` / `State::prepare_for`.
 - **Clean Stock Visuals + Optional Performance Switches**: Stock visuals by default (`VICTORY_COMPUTE_FAST=0` prevents distant LOD blinking; DXR 1.1 `VICTORY_HW_RT` & `VICTORY_WATER_LIGHT` opt-in via `F1`), plus optional `VICTORY_LOD_SCALE`, `VICTORY_SMALL_CULL`, and `VICTORY_VEHICLE_LOD_BIAS` (ported from `lobomfz/VIctory-xmem`).
-- **Vulkan 1.4 Engine (`victory-vk`)**: Verified RTX 5070 tests (`23/23 PASS`) covering `RebarArena`, `CommandRing`, `Synchronization2`, `VK_KHR_ray_query`, and Phase 26 `VK_EXT_descriptor_buffer` `BindlessDescriptorTable` (65,536 slots in 256 KB ReBAR).
 
 ---
 

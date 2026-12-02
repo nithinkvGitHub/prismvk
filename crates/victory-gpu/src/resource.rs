@@ -5539,9 +5539,6 @@ pub(crate) extern "system" fn create_at_address(
     if address == 0 {
         return E_INVALIDARG;
     }
-    if desc.dimension == 1 {
-        crate::vk_render::register_guest_buffer(address, desc.width);
-    }
     tracing::debug!(
         address = format_args!("{address:#x}"),
         dimension = desc.dimension,

@@ -737,6 +737,7 @@ impl HostList {
             }
         }
         let (cbv_buf, at, was_used) = cbv_slot?;
+        let narrow = narrow_place() && enhanced_barriers(host);
         // SAFETY: `self.list` is open; `cbv_buf` is kept alive in `Deferred`
         // until reset, `from` is a live host copy covering `[src, end)`, and
         // `at..at + len` fits in `cbv_buf`.
@@ -748,8 +749,37 @@ impl HostList {
                     D3D12_RESOURCE_STATE_COPY_DEST,
                 )]);
             }
-            wait_for_all(host, self);
+            if narrow {
+                let mut pre = [buf_barrier(
+                    &from.buffer,
+                    D3D12_BARRIER_SYNC_ALL,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_ACCESS_COMMON,
+                    D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                )];
+                let ok = buffer_barriers(self, &pre);
+                drop_buf_barriers(&mut pre);
+                if !ok {
+                    wait_for_all(host, self);
+                }
+            } else {
+                wait_for_all(host, self);
+            }
             self.list.CopyBufferRegion(&cbv_buf, at, &from.buffer, from.offset(src as u64), len as u64);
+            if narrow {
+                let mut post = [buf_barrier(
+                    &from.buffer,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_SYNC_ALL,
+                    D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                    D3D12_BARRIER_ACCESS_COMMON,
+                )];
+                let ok = buffer_barriers(self, &post);
+                drop_buf_barriers(&mut post);
+                if !ok {
+                    wait_for_all(host, self);
+                }
+            }
             crate::barstat::rb(&self.list, &[transition(
                 &cbv_buf,
                 D3D12_RESOURCE_STATE_COPY_DEST,

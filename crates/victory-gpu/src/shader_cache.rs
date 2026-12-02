@@ -305,7 +305,6 @@ fn worker_turn() -> Option<Turn<'static>> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    crate::vk_bridge::audit_xbox_shader_container(container);
     shader_variant(container, None)
 }
 

@@ -1,6 +1,6 @@
-# PrismVK (`vk-hybrid`) — Setup Guide & RTX 5070 Benchmarks
+# PrismVK (Pure D3D12) — Setup Guide & RTX 5070 Benchmarks
 
-Optimized NVIDIA RTX (Ada / Blackwell) build of `victory` / `prismvk.exe` with DXR 1.1 Hardware Ray Tracing, Water Tiled Lighting, D3D12 Barrier Batching, VRAM Block Trimming, and Hybrid Vulkan 1.4 (`victory-vk`) support.
+Optimized NVIDIA RTX (Ada / Blackwell) pure-D3D12 build of `victory` / `prismvk.exe` with DXR 1.1 Hardware Ray Tracing (opt-in), Water Tiled Lighting (opt-in), D3D12 Barrier Batching, and VRAM Block Trimming.
 
 ---
 
@@ -26,7 +26,7 @@ Tested on **Intel Core i5-13600KF** (14-core / 20-thread), **NVIDIA GeForce RTX 
 ## 2. Prerequisites
 
 - **OS**: Windows 11 (64-bit) with WDDM 3.1+ and **Resizable BAR (ReBAR)** enabled in BIOS.
-- **GPU**: NVIDIA GeForce RTX 40 / 50 series (DXR 1.1 + Vulkan 1.4 drivers).
+- **GPU**: NVIDIA GeForce RTX 40 / 50 series (Direct3D 12 Shader Model 6.6 + DXR 1.1 drivers).
 - **Toolchain (for building from source)**:
   - Rust (`rustup` / `cargo`, stable x86_64-pc-windows-msvc)
   - Visual Studio Build Tools / MSVC `14.44+` x64

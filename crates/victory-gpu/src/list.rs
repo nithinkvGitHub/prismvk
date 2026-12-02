@@ -1264,9 +1264,6 @@ fn uav_waits(this: This, list: &crate::host::HostList, host: &mut [Barrier], on_
         return (host.len(), all);
     }
     let (n, all) = fold_uavs(host, wrote, on_buffers);
-    if all {
-        crate::vk_render::record_uav_barrier();
-    }
     let all = all && (n > 0 || !wait_shared(list));
     if all {
         with_state(this, |_, state| state.waited());
@@ -3171,13 +3168,11 @@ mod state {
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         super::count_dispatch();
-        crate::vk_render::record_dispatch(0, [x, y, z]);
         with_state(this, |list, s| s.dispatch(list, x, y, z, 0));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6).
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
         super::count_draw();
-        crate::vk_render::record_dispatch_mesh(0, [x, y, z], 2560, 1440);
         with_state(this, |list, s| s.dispatch_mesh(list, [x, y, z]));
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
@@ -3729,6 +3724,8 @@ pub(crate) struct CompactBarrier {
     kind: u32,
     sync_before: u32,
     sync_after: u32,
+    access_before: u32,
+    access_after: u32,
     _pad: u32,
     resource: This,
 }
@@ -3777,6 +3774,42 @@ fn safe_sync(bits: u32) -> u32 {
     } else {
         masked
     }
+}
+
+/// Narrows a title `D3D12_BARRIER_ACCESS` bitfield to strictly sync-compatible
+/// access bits that match host usage (`NO_ACCESS`, `UNORDERED_ACCESS`,
+/// `SHADER_RESOURCE`, `COPY_DEST`, `COPY_SOURCE`), falling back to `COMMON (0)`
+/// for anything else (VB/IB/CBV/Indirect/RTV/DSV/mixed) so host SRV/copy views
+/// never miss a cache invalidation or trip D3D12 validation.
+fn safe_access(sync: u32, access: u32) -> u32 {
+    const NO_ACCESS: u32 = 0x8000_0000;
+    const UAV: u32 = 0x10;
+    const SRV: u32 = 0x80;
+    const COPY_DEST: u32 = 0x400;
+    const COPY_SOURCE: u32 = 0x800;
+    const SHADER_SYNC: u32 = 0x1 | 0x2 | 0x8 | 0x10 | 0x80 | 0x100 | 0x1000 | 0x2000;
+    const UAV_SYNC: u32 = SHADER_SYNC | 0x8000;
+    const COPY_SYNC: u32 = 0x1 | 0x200;
+
+    if access == NO_ACCESS {
+        return NO_ACCESS;
+    }
+    if access == UAV && (sync & UAV_SYNC) != 0 {
+        return UAV;
+    }
+    if access == SRV && (sync & SHADER_SYNC) != 0 {
+        return SRV;
+    }
+    if access == (UAV | SRV) && (sync & SHADER_SYNC) != 0 {
+        return UAV | SRV;
+    }
+    if access == COPY_DEST && (sync & COPY_SYNC) != 0 {
+        return COPY_DEST;
+    }
+    if access == COPY_SOURCE && (sync & COPY_SYNC) != 0 {
+        return COPY_SOURCE;
+    }
+    0
 }
 
 fn global_barrier_needs_host(sync_before: u32, sync_after: u32, access_before: u32, access_after: u32) -> bool {
@@ -3848,14 +3881,27 @@ fn classify_texture_barrier(
     TextureBarrierKind::Skip
 }
 
-fn push_scoped_global(out: &mut Vec<CompactBarrier>, sync_before: u32, sync_after: u32) {
+fn push_scoped_global(
+    out: &mut Vec<CompactBarrier>,
+    sync_before: u32,
+    sync_after: u32,
+    access_before: u32,
+    access_after: u32,
+) {
     let sb = safe_sync(sync_before);
     let sa = safe_sync(sync_after);
-    if !out.iter().any(|c| c.kind == 0 && c.sync_before == sb && c.sync_after == sa) {
+    let ab = safe_access(sb, access_before);
+    let aa = safe_access(sa, access_after);
+    if !out
+        .iter()
+        .any(|c| c.kind == 0 && c.sync_before == sb && c.sync_after == sa && c.access_before == ab && c.access_after == aa)
+    {
         out.push(CompactBarrier {
             kind: 0,
             sync_before: sb,
             sync_after: sa,
+            access_before: ab,
+            access_after: aa,
             _pad: 0,
             resource: std::ptr::null(),
         });
@@ -3890,7 +3936,7 @@ pub(crate) fn pack_barrier_groups(count: u32, groups: *const u8) -> PackedGroups
                     // SAFETY: title passed `group.num` global barriers (`<= 4096`, non-null).
                     let b = unsafe { p.add(i).read_unaligned() };
                     if global_barrier_needs_host(b.sync_before, b.sync_after, b.access_before, b.access_after) {
-                        push_scoped_global(&mut out, b.sync_before, b.sync_after);
+                        push_scoped_global(&mut out, b.sync_before, b.sync_after, b.access_before, b.access_after);
                     }
                 }
             }
@@ -3902,16 +3948,20 @@ pub(crate) fn pack_barrier_groups(count: u32, groups: *const u8) -> PackedGroups
                     match classify_texture_barrier(b.sync_before, b.sync_after, b.access_before, b.access_after) {
                         TextureBarrierKind::Skip => {}
                         TextureBarrierKind::ScopedGlobal => {
-                            push_scoped_global(&mut out, b.sync_before, b.sync_after);
+                            push_scoped_global(&mut out, b.sync_before, b.sync_after, b.access_before, b.access_after);
                         }
                         TextureBarrierKind::UavOnly => {
                             if b.resource.is_null() {
-                                push_scoped_global(&mut out, b.sync_before, b.sync_after);
+                                push_scoped_global(&mut out, b.sync_before, b.sync_after, b.access_before, b.access_after);
                             } else {
+                                let sb = safe_sync(b.sync_before);
+                                let sa = safe_sync(b.sync_after);
                                 out.push(CompactBarrier {
                                     kind: 1,
-                                    sync_before: safe_sync(b.sync_before),
-                                    sync_after: safe_sync(b.sync_after),
+                                    sync_before: sb,
+                                    sync_after: sa,
+                                    access_before: 0,
+                                    access_after: 0,
                                     _pad: 0,
                                     resource: b.resource,
                                 });
@@ -3929,10 +3979,14 @@ pub(crate) fn pack_barrier_groups(count: u32, groups: *const u8) -> PackedGroups
                         if b.resource.is_null() {
                             return PackedGroups::Global;
                         }
+                        let sb = safe_sync(b.sync_before);
+                        let sa = safe_sync(b.sync_after);
                         out.push(CompactBarrier {
                             kind: 2,
-                            sync_before: safe_sync(b.sync_before),
-                            sync_after: safe_sync(b.sync_after),
+                            sync_before: sb,
+                            sync_after: sa,
+                            access_before: safe_access(sb, b.access_before),
+                            access_after: safe_access(sa, b.access_after),
                             _pad: 0,
                             resource: b.resource,
                         });
@@ -3967,7 +4021,7 @@ mod bar_scratch {
         pub(super) globals: Vec<D3D12_GLOBAL_BARRIER>,
         pub(super) buffers: Vec<D3D12_BUFFER_BARRIER>,
         pub(super) kept: Vec<ID3D12Resource>,
-        pub(super) seen: Vec<(This, u32, u32)>,
+        pub(super) seen: Vec<(This, u32, u32, u32, u32)>,
         pub(super) uavs: Vec<Barrier>,
         pub(super) groups: Vec<D3D12_BARRIER_GROUP>,
     }
@@ -4063,8 +4117,8 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
                     g.globals.push(D3D12_GLOBAL_BARRIER {
                         SyncBefore: D3D12_BARRIER_SYNC(b.sync_before as i32),
                         SyncAfter: D3D12_BARRIER_SYNC(b.sync_after as i32),
-                        AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
-                        AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+                        AccessBefore: D3D12_BARRIER_ACCESS(b.access_before as i32),
+                        AccessAfter: D3D12_BARRIER_ACCESS(b.access_after as i32),
                     });
                 } else {
                     need_global_uav = true;
@@ -4075,7 +4129,12 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
                     if enhanced {
                         let sb = D3D12_BARRIER_SYNC(b.sync_before as i32);
                         let sa = D3D12_BARRIER_SYNC(b.sync_after as i32);
-                        if !g.globals.iter().any(|b| b.SyncBefore == sb && b.SyncAfter == sa) {
+                        if !g.globals.iter().any(|gb| {
+                            gb.SyncBefore == sb
+                                && gb.SyncAfter == sa
+                                && gb.AccessBefore == D3D12_BARRIER_ACCESS_COMMON
+                                && gb.AccessAfter == D3D12_BARRIER_ACCESS_COMMON
+                        }) {
                             g.globals.push(D3D12_GLOBAL_BARRIER {
                                 SyncBefore: sb,
                                 SyncAfter: sa,
@@ -4127,14 +4186,14 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
                         let raw = res.as_raw().cast_const().cast();
                         list.keep(&res);
                         if enhanced {
-                            let key = (raw, b.sync_before, b.sync_after);
+                            let key = (raw, b.sync_before, b.sync_after, b.access_before, b.access_after);
                             if !seen.contains(&key) {
                                 seen.push(key);
                                 buffers.push(D3D12_BUFFER_BARRIER {
                                     SyncBefore: D3D12_BARRIER_SYNC(b.sync_before as i32),
                                     SyncAfter: D3D12_BARRIER_SYNC(b.sync_after as i32),
-                                    AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
-                                    AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+                                    AccessBefore: D3D12_BARRIER_ACCESS(b.access_before as i32),
+                                    AccessAfter: D3D12_BARRIER_ACCESS(b.access_after as i32),
                                     pResource: std::mem::ManuallyDrop::new(Some(res)),
                                     Offset: 0,
                                     Size: u64::MAX,
@@ -5009,6 +5068,8 @@ mod tests {
                 assert_eq!(items[0].kind, 2);
                 assert_eq!(items[0].sync_before, 0x80);
                 assert_eq!(items[0].sync_after, 0x800);
+                assert_eq!(items[0].access_before, 0x10);
+                assert_eq!(items[0].access_after, 0);
                 assert_eq!(items[0].resource, fake_res);
             }
             _ => panic!("expected narrowed buffer barrier"),
@@ -5017,6 +5078,14 @@ mod tests {
         // Split sync flag is stripped; unknown bits fall back to SYNC_ALL (1).
         assert_eq!(safe_sync(0x80 | 0x8000_0000), 0x80);
         assert_eq!(safe_sync(0x0001_0000), 1);
+
+        // Narrowed access bits require a compatible sync stage, else COMMON (0).
+        assert_eq!(safe_access(0x80, 0x8000_0000), 0x8000_0000);
+        assert_eq!(safe_access(0x80, 0x10), 0x10);
+        assert_eq!(safe_access(0x80, 0x80), 0x80);
+        assert_eq!(safe_access(0x200, 0x400), 0x400);
+        assert_eq!(safe_access(0x200, 0x10), 0);
+        assert_eq!(safe_access(0x800, 0x200), 0);
     }
 
     /// `ClearDepthStencilView` calls whose flags mask to zero after stripping
