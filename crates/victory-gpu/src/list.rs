@@ -1326,7 +1326,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             use windows::Win32::Graphics::Direct3D12::*;
             use windows::core::Interface;
             const BEGIN_ONLY: u32 = 1;
-            let enhanced = crate::host::host().is_some_and(crate::host::place::enhanced_barriers);
+            let enhanced = !list.is_compute()
+                && crate::host::host().is_some_and(crate::host::place::enhanced_barriers);
             let (mut skipped, mut narrowed, mut need_global) = (0u64, 0u64, false);
             let mut enhanced_bufs: Vec<D3D12_BUFFER_BARRIER> = Vec::new();
             let mut seen_bufs: Vec<This> = Vec::new();
@@ -2142,7 +2143,7 @@ extern "system" fn resolve(
         use windows::core::Interface;
         const RESOLVE_DEST: u32 = 0x1000;
         const RESOLVE_SOURCE: u32 = 0x2000;
-        if unlike(dst, src) {
+        if list.is_compute() || unlike(dst, src) {
             return;
         }
         // Depth textures shaders also write: what they wrote, first.
@@ -3950,7 +3951,8 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
     };
     // SAFETY: caller passes `count` valid `CompactBarrier` records from the thin tape or stack.
     let slice = unsafe { std::slice::from_raw_parts(items, count) };
-    let enhanced = crate::host::host().is_some_and(crate::host::place::enhanced_barriers);
+    let enhanced = !list.is_compute()
+        && crate::host::host().is_some_and(crate::host::place::enhanced_barriers);
     let mut g = bar_scratch::take();
     let mut need_global_uav = false;
     for &b in slice {

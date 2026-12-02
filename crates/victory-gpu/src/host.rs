@@ -11236,8 +11236,15 @@ impl HostList {
     /// The list as `ID3D12GraphicsCommandList7`, asked when it was made: the
     /// enhanced barriers of `VICTORY_NARROW_BARRIERS` and of the placed copies
     /// would otherwise ask the host for the interface on every call.
+    /// Returns `None` on hardware `D3D12_COMMAND_LIST_TYPE_COMPUTE` lists so
+    /// Enhanced Barriers (which reject `SYNC_ALL` / graphics sync bits on
+    /// COMPUTE lists) always fall back cleanly to sanitized legacy barriers.
     pub(crate) fn list7(&self) -> Option<&ID3D12GraphicsCommandList7> {
-        self.list7.as_ref()
+        if self.is_compute {
+            None
+        } else {
+            self.list7.as_ref()
+        }
     }
 
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
@@ -11409,6 +11416,8 @@ impl HostList {
                         "async compute list Close() failed — resetting empty cleanly instead of crashing"
                     );
                 }
+                self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                self.deferred().copies.clear();
                 let allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = unsafe { allocator.0.Reset() };
                 let _ = unsafe { self.list.Reset(&allocator.0, None) };
@@ -11829,7 +11838,10 @@ impl HostList {
     /// records the barrier: for textures that are not a title resource's
     /// host copy (colour twins) and for the copies between the two.
     fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
-        let wanted = legal_for(copy.flags(), wanted);
+        let mut wanted = legal_for(copy.flags(), wanted);
+        if self.is_compute {
+            wanted = legal_compute_state(wanted);
+        }
         self.changed_something();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
