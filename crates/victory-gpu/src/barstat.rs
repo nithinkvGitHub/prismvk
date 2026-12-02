@@ -93,7 +93,34 @@ pub(crate) unsafe fn rb(list: &ID3D12GraphicsCommandList, barriers: &[D3D12_RESO
         }
     }
     // SAFETY: the caller's.
-    unsafe { list.ResourceBarrier(barriers) };
+    if unsafe { list.GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE } {
+        let mut legal: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(barriers.len());
+        for b in barriers {
+            if b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION {
+                // SAFETY: `Type == TRANSITION` selects the `Transition` union arm.
+                let t = unsafe { &b.Anonymous.Transition };
+                let before = crate::host::legal_compute_state(t.StateBefore.0 as u32);
+                let after = crate::host::legal_compute_state(t.StateAfter.0 as u32);
+                if before == after {
+                    continue;
+                }
+                let mut copy = b.clone();
+                // SAFETY: `copy.Type == TRANSITION`.
+                unsafe {
+                    (*copy.Anonymous.Transition).StateBefore = D3D12_RESOURCE_STATES(before as i32);
+                    (*copy.Anonymous.Transition).StateAfter = D3D12_RESOURCE_STATES(after as i32);
+                }
+                legal.push(copy);
+            } else {
+                legal.push(b.clone());
+            }
+        }
+        if !legal.is_empty() {
+            unsafe { list.ResourceBarrier(&legal) };
+        }
+    } else {
+        unsafe { list.ResourceBarrier(barriers) };
+    }
 }
 
 /// An enhanced `Barrier` call with this many global, buffer and texture barriers.
