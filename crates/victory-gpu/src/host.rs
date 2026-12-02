@@ -76,6 +76,7 @@ pub(crate) struct Host {
     compute_queue: Option<ID3D12CommandQueue>,
     compute_fence: Option<ID3D12Fence>,
     compute_seq: std::sync::atomic::AtomicU64,
+    direct_waited_compute_seq: std::sync::atomic::AtomicU64,
     direct_handoff_fence: Option<ID3D12Fence>,
     direct_handoff_seq: std::sync::atomic::AtomicU64,
 }
@@ -1882,6 +1883,7 @@ fn create() -> anyhow::Result<Host> {
             compute_queue,
             compute_fence,
             compute_seq: std::sync::atomic::AtomicU64::new(0),
+            direct_waited_compute_seq: std::sync::atomic::AtomicU64::new(0),
             direct_handoff_fence,
             direct_handoff_seq: std::sync::atomic::AtomicU64::new(0),
         })
@@ -2299,6 +2301,11 @@ pub(crate) struct HostList {
     /// Set when `Close()` fails on a `COMPUTE` list so submission skips it
     /// instead of passing an unclosed command list to `ExecuteCommandLists`.
     close_failed: std::sync::atomic::AtomicBool,
+    /// Depth-plane twin passes deferred from a `COMPUTE` list to a tiny `DIRECT`
+    /// post-list so `record_plane_pass` never runs on `COMPUTE` and depth planes
+    /// are never dropped.
+    pending_planes: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>)>>,
+    post_plane: Mutex<Option<Prelude>>,
     /// The same list as `ID3D12GraphicsCommandList7`, asked once when it was
     /// made: the narrow barriers and the placed copies use it on every
     /// submission, and each `.cast::<>()` there is a `QueryInterface`.
@@ -7993,6 +8000,8 @@ impl Host {
                 list,
                 is_compute,
                 close_failed: std::sync::atomic::AtomicBool::new(false),
+                pending_planes: Mutex::default(),
+                post_plane: Mutex::new(None),
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 shared_scratch: Mutex::new(Scratch::shared()),
@@ -10004,17 +10013,16 @@ impl Host {
         let has_compute = lists.iter().any(is_comp);
 
         if !has_compute {
-            // Pure DIRECT submission: GPU-wait on compute_queue ONLY if two_queues::Plan
-            // reported a real dependency on prior async compute work.
-            let need_wait = placed.is_some_and(|p| {
-                p.engine == two_queues::Engine::Direct && p.wait.is_some()
-            });
+            // Pure DIRECT submission: GPU-wait on compute_queue whenever async
+            // compute has unwaited work in flight so DIRECT never reads half-written
+            // lighting/GI/shadow buffers (D3D12 id=1047). Compute still overlaps in
+            // hardware parallel with the prior DIRECT submission.
+            let cv = self.compute_seq.load(Ordering::Acquire);
+            let waited = self.direct_waited_compute_seq.load(Ordering::Acquire);
             return unsafe {
-                if need_wait {
-                    let cv = self.compute_seq.load(Ordering::Acquire);
-                    if cv > 0 {
-                        self.queue.Wait(cf, cv)?;
-                    }
+                if cv > waited {
+                    self.queue.Wait(cf, cv)?;
+                    self.direct_waited_compute_seq.store(cv, Ordering::Release);
                 }
                 let mut from = 0;
                 for &to in cuts {
@@ -10058,6 +10066,7 @@ impl Host {
                 } else {
                     if last_cv > 0 {
                         self.queue.Wait(cf, last_cv)?;
+                        self.direct_waited_compute_seq.fetch_max(last_cv, Ordering::AcqRel);
                     }
                     before_send(&self.queue);
                     self.queue.ExecuteCommandLists(&lists[i..j]);
@@ -10594,6 +10603,9 @@ impl Host {
             }
             if !list.close_failed.load(Ordering::Relaxed) {
                 lists.push(list.list.cast().ok());
+                if let Some(post) = list.record_post_planes(self) {
+                    lists.push(Some(post));
+                }
             }
         }
         batch.fill();
@@ -11574,6 +11586,7 @@ impl HostList {
         let left_open = self.still_left_open();
         self.changed_something();
         self.close_failed.store(false, Ordering::Relaxed);
+        self.pending_planes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.holding.store(false, Ordering::Relaxed);
         self.has_placed.store(false, Ordering::Relaxed);
         self.mesh_bound.store(false, Ordering::Relaxed);
@@ -12025,9 +12038,7 @@ impl HostList {
                 // and only the depth plane's pass is left.
                 let copy = u.behind[0] == Some(true);
                 u.behind[0] = Some(false);
-                if !self.is_compute || u.twin.plane.is_none() {
-                    u.late = false;
-                }
+                u.late = false;
                 (u.depth.clone(), u.twin.clone(), copy)
             })
             .collect();
@@ -12036,8 +12047,65 @@ impl HostList {
             if *copy {
                 self.twin_copy(depth, twin, false);
             }
-            self.pass_plane(depth, twin);
+            if self.is_compute {
+                if twin.plane.is_some() {
+                    self.pending_planes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((depth.clone(), twin.clone()));
+                }
+            } else {
+                self.pass_plane(depth, twin);
+            }
             self.settle(depth, SHADER_RESOURCE);
+        }
+    }
+
+    /// Records any deferred depth-plane twin passes from a `COMPUTE` list onto
+    /// a tiny `DIRECT` post-list so `record_plane_pass` runs safely on `DIRECT`
+    /// right after the `COMPUTE` list finishes.
+    fn record_post_planes(&self, host: &Host) -> Option<ID3D12CommandList> {
+        let items = {
+            let mut guard = self.pending_planes.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_empty() {
+                return None;
+            }
+            std::mem::take(&mut *guard)
+        };
+        let mut slot = self.post_plane.lock().unwrap_or_else(|e| e.into_inner());
+        let (allocator, cmd) = match slot.as_ref() {
+            Some(p) => p,
+            None => {
+                *slot = host.make_prelude();
+                slot.as_ref()?
+            }
+        };
+        const UNORDERED_ACCESS: u32 = 0x8;
+        const DEPTH_WRITE: u32 = 0x10;
+        const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+        const PIXEL_SHADER_RESOURCE: u32 = 0x80;
+        unsafe {
+            allocator.Reset().ok()?;
+            cmd.Reset(allocator, None).ok()?;
+            for (depth, twin) in &items {
+                let Some(plane) = &twin.plane else { continue };
+                let depth_state = legal_compute_state(legal_for(depth.flags(), NON_PIXEL_SHADER_RESOURCE | PIXEL_SHADER_RESOURCE));
+                let mut pre = Vec::with_capacity(2);
+                if depth_state != DEPTH_WRITE {
+                    pre.push(transition(&depth.texture, D3D12_RESOURCE_STATES(depth_state as i32), D3D12_RESOURCE_STATES(DEPTH_WRITE as i32)));
+                }
+                pre.push(transition(&plane.texture, D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32), D3D12_RESOURCE_STATES(PIXEL_SHADER_RESOURCE as i32)));
+                cmd.ResourceBarrier(&pre);
+                record_plane_pass(cmd, &depth.texture, &plane.texture, &twin.plane_views);
+                let mut post = Vec::with_capacity(2);
+                post.push(transition(&plane.texture, D3D12_RESOURCE_STATES(PIXEL_SHADER_RESOURCE as i32), D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32)));
+                if depth_state != DEPTH_WRITE {
+                    post.push(transition(&depth.texture, D3D12_RESOURCE_STATES(DEPTH_WRITE as i32), D3D12_RESOURCE_STATES(depth_state as i32)));
+                }
+                cmd.ResourceBarrier(&post);
+            }
+            cmd.Close().ok()?;
+            cmd.cast::<ID3D12CommandList>().ok()
         }
     }
 
