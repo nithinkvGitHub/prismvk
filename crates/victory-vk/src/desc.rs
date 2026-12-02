@@ -177,6 +177,84 @@ impl DescriptorBufferHeap {
         unsafe { self.ext.get_descriptor(&get_info, dst) };
     }
 
+    /// Writes a `UNIFORM_BUFFER` (CBV) descriptor directly into ReBAR VRAM at `byte_offset`.
+    pub fn write_uniform_buffer_descriptor(
+        &self,
+        byte_offset: usize,
+        buffer_gpu_va: u64,
+        range_bytes: u64,
+    ) {
+        let len = self.sizes.uniform_buffer;
+        assert!(byte_offset + len <= self.capacity as usize);
+        let addr_info = vk::DescriptorAddressInfoEXT::default()
+            .address(buffer_gpu_va)
+            .range(range_bytes);
+        let get_info = vk::DescriptorGetInfoEXT::default()
+            .ty(vk::DescriptorType::UNIFORM_BUFFER)
+            .data(vk::DescriptorDataEXT {
+                p_uniform_buffer: &addr_info,
+            });
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(self.base_cpu.as_ptr().add(byte_offset), len)
+        };
+        unsafe { self.ext.get_descriptor(&get_info, dst) };
+    }
+
+    /// Writes a `STORAGE_IMAGE` (UAV) descriptor directly into ReBAR VRAM at `byte_offset`.
+    pub fn write_storage_image_descriptor(
+        &self,
+        byte_offset: usize,
+        view: vk::ImageView,
+        layout: vk::ImageLayout,
+    ) {
+        let len = self.sizes.storage_image;
+        assert!(byte_offset + len <= self.capacity as usize);
+        let img_info = vk::DescriptorImageInfo::default()
+            .image_view(view)
+            .image_layout(layout);
+        let get_info = vk::DescriptorGetInfoEXT::default()
+            .ty(vk::DescriptorType::STORAGE_IMAGE)
+            .data(vk::DescriptorDataEXT {
+                p_storage_image: &img_info,
+            });
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(self.base_cpu.as_ptr().add(byte_offset), len)
+        };
+        unsafe { self.ext.get_descriptor(&get_info, dst) };
+    }
+
+    /// Writes a null `SAMPLED_IMAGE` descriptor into ReBAR VRAM at `byte_offset`
+    /// so evicted or unpopulated bindless slots safely return 0.
+    pub fn write_null_sampled_image_descriptor(&self, byte_offset: usize) {
+        let len = self.sizes.sampled_image;
+        assert!(byte_offset + len <= self.capacity as usize);
+        let get_info = vk::DescriptorGetInfoEXT::default()
+            .ty(vk::DescriptorType::SAMPLED_IMAGE)
+            .data(vk::DescriptorDataEXT {
+                p_sampled_image: std::ptr::null(),
+            });
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(self.base_cpu.as_ptr().add(byte_offset), len)
+        };
+        unsafe { self.ext.get_descriptor(&get_info, dst) };
+    }
+
+    /// Flushes `[offset, offset + len)` of the descriptor buffer if the host ReBAR heap
+    /// is non-coherent; a no-op when `coherent` is true.
+    pub fn flush_range(&self, offset: u64, len: u64, coherent: bool) -> Result<(), VkError> {
+        if coherent || len == 0 {
+            return Ok(());
+        }
+        let aligned_off = offset & !63;
+        let aligned_end = (offset + len).next_multiple_of(64).min(self.capacity);
+        let range = [vk::MappedMemoryRange::default()
+            .memory(self.memory)
+            .offset(aligned_off)
+            .size(aligned_end - aligned_off)];
+        unsafe { self.device.flush_mapped_memory_ranges(&range)? };
+        Ok(())
+    }
+
     /// Creates a bindless `VK_EXT_descriptor_buffer` layout holding `texture_count`
     /// (e.g. `65,536`) sampled images in a single ReBAR array (`256 KB` on RTX 5070!).
     pub fn create_bindless_image_layout(
@@ -242,6 +320,123 @@ impl Drop for DescriptorBufferHeap {
             self.device.unmap_memory(self.memory);
             self.device.destroy_buffer(self.buffer, None);
             self.device.free_memory(self.memory, None);
+        }
+    }
+}
+
+/// Phase 26: O(1) slot-indexed bindless descriptor table backed directly by
+/// [`DescriptorBufferHeap`] in ReBAR VRAM (zero D3D12 descriptor-heap scanning,
+/// zero CPU shadow copies, zero texture-queue mutex contention).
+pub struct BindlessDescriptorTable {
+    pub base_offset: usize,
+    pub binding_offset: usize,
+    pub slot_stride: usize,
+    pub max_slots: u32,
+    pub set_layout: vk::DescriptorSetLayout,
+    pub layout_bytes: u64,
+    dirty_min: usize,
+    dirty_max: usize,
+}
+
+impl BindlessDescriptorTable {
+    /// Creates a `max_slots` sampled-image bindless table inside `heap` at `base_offset`
+    /// (aligned to `heap.sizes.alignment`).
+    pub fn new_sampled_images(
+        heap: &DescriptorBufferHeap,
+        base_offset: usize,
+        max_slots: u32,
+    ) -> Result<Self, VkError> {
+        let align = heap.sizes.alignment as usize;
+        let aligned_base = (base_offset + align - 1) & !(align - 1);
+        let (set_layout, layout_bytes) = heap.create_bindless_image_layout(max_slots)?;
+        let binding_offset = heap.binding_offset(set_layout, 0) as usize;
+        assert!(
+            aligned_base + layout_bytes as usize <= heap.capacity as usize,
+            "BindlessDescriptorTable ({layout_bytes} bytes at {aligned_base}) exceeds DescriptorBufferHeap capacity ({})",
+            heap.capacity
+        );
+        Ok(Self {
+            base_offset: aligned_base,
+            binding_offset,
+            slot_stride: heap.sizes.sampled_image,
+            max_slots,
+            set_layout,
+            layout_bytes,
+            dirty_min: usize::MAX,
+            dirty_max: 0,
+        })
+    }
+
+    #[inline]
+    pub fn slot_byte_offset(&self, slot: u32) -> usize {
+        assert!(slot < self.max_slots, "bindless slot {slot} >= max_slots {}", self.max_slots);
+        self.base_offset + self.binding_offset + (slot as usize) * self.slot_stride
+    }
+
+    /// Writes a sampled-image descriptor directly into ReBAR VRAM at `slot` in O(1).
+    pub fn set_sampled_image(
+        &mut self,
+        heap: &DescriptorBufferHeap,
+        slot: u32,
+        view: vk::ImageView,
+        layout: vk::ImageLayout,
+    ) {
+        let off = self.slot_byte_offset(slot);
+        heap.write_sampled_image_descriptor(off, view, layout);
+        self.mark_dirty(off, self.slot_stride);
+    }
+
+    /// Clears `slot` to a safe hardware null sampled-image descriptor in O(1).
+    pub fn clear_slot(&mut self, heap: &DescriptorBufferHeap, slot: u32) {
+        let off = self.slot_byte_offset(slot);
+        heap.write_null_sampled_image_descriptor(off);
+        self.mark_dirty(off, self.slot_stride);
+    }
+
+    #[inline]
+    fn mark_dirty(&mut self, off: usize, len: usize) {
+        self.dirty_min = self.dirty_min.min(off);
+        self.dirty_max = self.dirty_max.max(off + len);
+    }
+
+    /// Returns `(dirty_offset, dirty_len)` since the last flush, or `None` if clean.
+    pub fn dirty_span(&self) -> Option<(u64, u64)> {
+        if self.dirty_max > self.dirty_min {
+            Some((self.dirty_min as u64, (self.dirty_max - self.dirty_min) as u64))
+        } else {
+            None
+        }
+    }
+
+    /// Flushes any dirty descriptor writes to VRAM (no-op on coherent ReBAR) and resets tracking.
+    pub fn flush_dirty(&mut self, heap: &DescriptorBufferHeap, coherent: bool) -> Result<u64, VkError> {
+        let Some((off, len)) = self.dirty_span() else {
+            return Ok(0);
+        };
+        heap.flush_range(off, len, coherent)?;
+        self.dirty_min = usize::MAX;
+        self.dirty_max = 0;
+        Ok(len)
+    }
+
+    /// Binds this table to `first_set` on `cmd`.
+    pub fn cmd_bind_set(
+        &self,
+        heap: &DescriptorBufferHeap,
+        cmd: vk::CommandBuffer,
+        bind_point: vk::PipelineBindPoint,
+        pipeline_layout: vk::PipelineLayout,
+        first_set: u32,
+    ) {
+        heap.cmd_bind(cmd);
+        heap.cmd_set_offset(cmd, bind_point, pipeline_layout, first_set, self.base_offset as u64);
+    }
+
+    /// Destroys the underlying `VkDescriptorSetLayout`.
+    pub fn destroy(&mut self, ctx: &VkContext) {
+        if self.set_layout != vk::DescriptorSetLayout::null() {
+            unsafe { ctx.device.destroy_descriptor_set_layout(self.set_layout, None) };
+            self.set_layout = vk::DescriptorSetLayout::null();
         }
     }
 }

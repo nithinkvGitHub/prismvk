@@ -223,12 +223,9 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_WAIT_SPIN", "250"),
     ("VICTORY_WIDE_SPIN", "150"),
     ("VICTORY_WIDE_CHUNK", "2"),
-    // Balanced CPU scaling (prevents oversubscription & submission/texture-queue lock contention):
-    // - WIDE_THREADS=6, THIN_THREADS=8, LIST_PRIORITY=-1 (BELOW_NORMAL): keeps P-cores free for
-    //   the single submitting thread while maintaining parallel refresh & list translation.
-    // - FRONT_SIFT=1: parallelizes sifting 9,274 refresh spans/frame.
-    ("VICTORY_WIDE_THREADS", "6"),
-    ("VICTORY_THIN_THREADS", "8"),
+    // CPU-agnostic threading defaults (thread counts auto-scale to each user's CPU via
+    // available_parallelism(), while LIST_PRIORITY=-1 keeps main/P-cores free for the
+    // submitting thread and FRONT_SIFT=1 parallelizes refresh span sifting):
     ("VICTORY_LIST_PRIORITY", "-1"),
     ("VICTORY_FRONT_SIFT", "1"),
     // Verified zero-crash, zero-recompile CPU + GPU + driving-stutter stack:
@@ -270,6 +267,7 @@ const KEPT: &[&str] = &[
     "VICTORY_WATER_LIGHT",
     "VICTORY_COMPUTE_FAST",
     "VICTORY_TEXTURE_ROOM_PERCENT",
+    "VICTORY_QUEUE_BATCH_MAX",
     "VICTORY_CONFIG",
     "VICTORY_GAME_DIR",
     "VICTORY_CACHE_DIR",

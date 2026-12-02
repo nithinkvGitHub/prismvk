@@ -86,10 +86,9 @@ All verified visual and CPU tuning defaults are baked into `prismvk.exe` automat
 | `VICTORY_COMPUTE_FAST` | `0` | Disabled by default to prevent distant LOD/culling object blinking |
 | `VICTORY_TEXTURE_ROOM_PERCENT` | `92` | Prevents distant texture uploads from stalling on the room line |
 | `VICTORY_SPARE_BLOCKS` | `2` | Releases ~1.0 GB of idle texture pool blocks back to Windows |
-| `VICTORY_THIN_THREADS` | `8` | Parallel command-list translation without oversubscribing P-cores |
-| `VICTORY_WIDE_THREADS` | `6` | Parallel buffer/texture refresh workers |
-| `VICTORY_LIST_PRIORITY` | `-1` | Keeps P-cores free for the single submitting thread |
-| `VICTORY_PASSES_HOT` | `1` | Avoids spin-starving the submitting thread |
+| `VICTORY_LIST_PRIORITY` | `-1` | Keeps primary CPU cores free for the submitting thread (worker counts auto-scale to any CPU) |
+| `VICTORY_PASSES_HOT` | `1` | Avoids spin-starving the submitting thread on any CPU |
+| `VICTORY_QUEUE_BATCH_MAX` | `512` | Batches bindless texture-queue writes to cut multi-thread lock contention |
 | `VICTORY_NARROW_BARRIERS` | `1` | Scoped barriers + D3D12 `ensure_state` barrier batcher |
 | `VICTORY_GPU_DETILE` | `1` | Offloads 4KB_S / 64KB_D texture detiling to GPU compute |
 | `VICTORY_TEXSPK_PASS_MS` | `20` | Keeps bindless texture streaming backlog at 0 frames behind |

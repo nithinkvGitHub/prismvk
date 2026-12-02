@@ -2599,7 +2599,7 @@ pub(crate) struct QueueBatch {
 }
 
 /// The batch size for [QueueBatch]: ops accumulated before the texture
-/// queue's lock is taken. `VICTORY_QUEUE_BATCH_MAX=N` (1-4096; default 64)
+/// queue's lock is taken. `VICTORY_QUEUE_BATCH_MAX=N` (1-4096; default 512)
 /// raises it to reduce lock acquisitions in descriptor-mirror loops.
 fn queue_batch_max() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -2608,7 +2608,7 @@ fn queue_batch_max() -> usize {
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
             .filter(|n| (1..=4096).contains(n))
-            .unwrap_or(64)
+            .unwrap_or(512)
     })
 }
 
@@ -3604,10 +3604,32 @@ impl HostHeap {
             Ok(queue) => queue,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
-                let started = std::time::Instant::now();
-                let queue = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-                super::QUEUE_LOCK[1][site].fetch_add(super::waited(0, started), Relaxed);
-                queue
+                // Brief user-space spin before kernel futex wait: most holds are microsecond-scale
+                // batch flushes, so spinning avoids OS context-switch stalls under multi-thread sync.
+                let mut acquired = None;
+                for _ in 0..32 {
+                    std::hint::spin_loop();
+                    match self.textures.try_lock() {
+                        Ok(q) => {
+                            acquired = Some(q);
+                            break;
+                        }
+                        Err(std::sync::TryLockError::Poisoned(e)) => {
+                            acquired = Some(e.into_inner());
+                            break;
+                        }
+                        Err(std::sync::TryLockError::WouldBlock) => {}
+                    }
+                }
+                match acquired {
+                    Some(q) => q,
+                    None => {
+                        let started = std::time::Instant::now();
+                        let queue = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+                        super::QUEUE_LOCK[1][site].fetch_add(super::waited(0, started), Relaxed);
+                        queue
+                    }
+                }
             }
         };
         super::QUEUE_LOCK[0][site].fetch_add(1, Relaxed);

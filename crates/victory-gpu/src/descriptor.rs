@@ -654,9 +654,12 @@ pub(crate) fn sync_heaps() {
         // since: a shader may pick them by index.
         let before = host.copied_before(frame);
         let of_tables = std::sync::atomic::AtomicU64::new(0);
-        crate::land::each_view(true, before.len().div_ceil(records_a_job), &|n| {
+        // Scale chunk size so huge rounds (thousands of records) stay capped at ~16
+        // worker chunks instead of hammering the texture-queue mutex 200+ times/frame.
+        let before_chunk = records_a_job.max(before.len().div_ceil(16));
+        crate::land::each_view(true, before.len().div_ceil(before_chunk), &|n| {
             let mut batch = host::QueueFlusher::new(host);
-            for &index in before.chunks(records_a_job).nth(n).unwrap_or_default() {
+            for &index in before.chunks(before_chunk).nth(n).unwrap_or_default() {
                 if host.copied_tabled(index, frame) {
                     of_tables.fetch_add(1, Relaxed);
                 } else {
@@ -837,9 +840,10 @@ pub(crate) fn sync_heaps() {
         }
         spent[1] += since(began);
         let began = std::time::Instant::now();
-        crate::land::each_view(true, make.len().div_ceil(records_a_job), &|n| {
+        let make_chunk = records_a_job.max(make.len().div_ceil(16));
+        crate::land::each_view(true, make.len().div_ceil(make_chunk), &|n| {
             let mut batch = host::QueueFlusher::new(host);
-            for &index in make.chunks(records_a_job).nth(n).unwrap_or_default() {
+            for &index in make.chunks(make_chunk).nth(n).unwrap_or_default() {
                 batch.mirror(index, start + u64::from(index) * step, false);
             }
         });

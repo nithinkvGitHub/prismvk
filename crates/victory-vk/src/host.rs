@@ -19,7 +19,7 @@ use victory_spirv::{
 
 use crate::cache::PipelineDiskCache;
 use crate::cmd::{BarrierBatch, CommandRing};
-use crate::desc::DescriptorBufferHeap;
+use crate::desc::{BindlessDescriptorTable, DescriptorBufferHeap};
 use crate::device::{VkContext, VkError};
 use crate::pipeline::{ComputePipeline, ComputePushArgs};
 use crate::profiler::GpuProfiler;
@@ -142,6 +142,17 @@ impl VkHost {
     /// Returns the disk path of the persistent `VkPipelineCache`, if configured.
     pub fn pipeline_cache_path(&self) -> Option<&Path> {
         self.cache_path.as_deref()
+    }
+
+    /// Phase 26: creates a `max_slots` O(1) bindless image descriptor table inside
+    /// `self.desc_heap` (`VK_EXT_descriptor_buffer` in ReBAR VRAM).
+    pub fn create_bindless_image_table(
+        &self,
+        base_offset: usize,
+        max_slots: u32,
+    ) -> Result<BindlessDescriptorTable, VkError> {
+        let heap = self.desc_heap.as_ref().ok_or(VkError::NoRebarMemory)?;
+        BindlessDescriptorTable::new_sampled_images(heap, base_offset, max_slots)
     }
 
     /// Attaches a Win32 `VK_KHR_swapchain` (`HWND`) to this `VkHost` for direct Vulkan presentation.

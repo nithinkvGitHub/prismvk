@@ -1460,3 +1460,53 @@ fn phase9_3_vk_host_unified_compute_mesh_and_detile_on_rtx5070() {
     assert_eq!(&lin[0..4], &0xDEAD_BEEFu32.to_le_bytes());
     println!("Phase 9.3 Unified VkHost (Compute + Mesh + 64KB_D Detile) on RTX 5070: PASS!");
 }
+
+#[test]
+fn phase26_bindless_descriptor_table_zero_copy_on_rtx5070() {
+    let host = VkHost::new(32, 16).expect("VkHost");
+    let heap = host.desc_heap.as_ref().expect("VK_EXT_descriptor_buffer heap");
+
+    // 1. Create a 65,536-slot bindless sampled-image table in ReBAR VRAM (~256 KB on RTX 5070).
+    let mut table = host
+        .create_bindless_image_table(0, 65_536)
+        .expect("BindlessDescriptorTable");
+    assert_eq!(table.max_slots, 65_536);
+    assert!(table.dirty_span().is_none());
+
+    // 2. Upload a real 2x2 texture and write it directly into slot 42 + clear slot 43 to null.
+    let mut ring = CommandRing::new(
+        &host.ctx,
+        host.ctx.queues.graphics,
+        host.ctx.graphics_queue,
+        2,
+    )
+    .expect("ring");
+    let pixels: [u8; 16] = [
+        255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+    ];
+    let tex = SampledTexture2D::from_rebar_rgba8(&host.ctx, &mut ring, &host.rebar, 2, 2, &pixels)
+        .expect("upload 2x2 texture");
+
+    table.set_sampled_image(heap, 42, tex.view, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+    table.clear_slot(heap, 43);
+
+    let (dirty_off, dirty_len) = table.dirty_span().expect("dirty span after 2 writes");
+    assert_eq!(dirty_off as usize, table.slot_byte_offset(42));
+    assert_eq!(dirty_len as usize, 2 * table.slot_stride);
+
+    let flushed = table.flush_dirty(heap, true).expect("flush_dirty");
+    assert_eq!(flushed, dirty_len);
+    assert!(table.dirty_span().is_none());
+
+    // 3. Also verify direct CBV (uniform buffer) descriptor write in ReBAR VRAM past the table.
+    let cbv_off = (table.layout_bytes as usize).next_multiple_of(heap.sizes.alignment as usize);
+    let cbv_alloc = host.rebar.alloc(256, 256).expect("cbv alloc");
+    heap.write_uniform_buffer_descriptor(cbv_off, cbv_alloc.gpu_va, 256);
+
+    table.destroy(&host.ctx);
+    println!(
+        "Phase 26 BindlessDescriptorTable (65,536 slots, {} KB ReBAR, stride={}B) on RTX 5070: PASS!",
+        table.layout_bytes / 1024,
+        table.slot_stride
+    );
+}

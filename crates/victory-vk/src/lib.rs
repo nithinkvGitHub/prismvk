@@ -28,7 +28,7 @@ pub use ash;
 pub use victory_spirv;
 pub use cache::PipelineDiskCache;
 pub use cmd::{BarrierBatch, CommandRing};
-pub use desc::{DescriptorBufferHeap, DescriptorSizes};
+pub use desc::{BindlessDescriptorTable, DescriptorBufferHeap, DescriptorSizes};
 pub use device::{QueueFamilies, VkContext, VkError};
 pub use host::{ComputeDispatchJob, VkHost};
 pub use interop::{SharedWin32Buffer, SharedWin32Image2D, SharedWin32Timeline};
