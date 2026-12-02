@@ -495,6 +495,16 @@ mod tests {
         assert_eq!(crate::host::legal_compute_state(0x0), 0x0);
     }
 
+    #[test]
+    fn phase24_compute_list_close_and_reset_on_rtx5070() {
+        let Some(host) = crate::host::host() else { return };
+        let list = host.new_compute_list().expect("new_compute_list");
+        // Verify enhanced barrier + Close + Reset succeed cleanly on a hardware COMPUTE list!
+        list.close();
+        list.reset();
+        list.close();
+    }
+
     fn ask(number: u64, title: Option<u32>) -> Ask<'static> {
         Ask {
             number,

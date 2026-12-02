@@ -7978,8 +7978,12 @@ impl Host {
                     ),
                 );
             }
-            // The list is open and empty: its run is timed from here.
-            let meter = crate::cardmeter::begin(&list, crate::cardmeter::Kind::Lists).raw();
+            // The list is open and empty: its run is timed from here (direct lists only).
+            let meter = if is_compute {
+                u32::MAX
+            } else {
+                crate::cardmeter::begin(&list, crate::cardmeter::Kind::Lists).raw()
+            };
             Ok(HostList {
                 allocator: Mutex::new((allocator, now_ms())),
                 list7: list.cast::<ID3D12GraphicsCommandList7>().ok(),
@@ -11353,11 +11357,13 @@ impl HostList {
         let _closing = crate::timeline::span("closing a host list");
         self.left_open[0].store(0, Ordering::Release);
         self.flush_indirect();
-        self.leave_mesh();
-        if crate::query::enabled() {
-            self.queries.lock().unwrap_or_else(|e| e.into_inner()).close(&self.list);
+        if !self.is_compute {
+            self.leave_mesh();
+            if crate::query::enabled() {
+                self.queries.lock().unwrap_or_else(|e| e.into_inner()).close(&self.list);
+            }
+            self.twins_to_depth(false);
         }
-        self.twins_to_depth(false);
         self.textures_back();
         let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some((scratch, _)) = scratch {
@@ -11391,7 +11397,8 @@ impl HostList {
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid"
+                "a host command list (compute={}) did not close ({e}): a command recorded into it was invalid",
+                self.is_compute
             ));
         }
     }
@@ -11627,7 +11634,7 @@ impl HostList {
         // The list is open and empty. One left open was begun when it was reset
         // before (the commands of that reset are still in it); any other has
         // lost the timestamp it was begun with.
-        if !left_open || self.meter.load(Ordering::Relaxed) == u32::MAX {
+        if !self.is_compute && (!left_open || self.meter.load(Ordering::Relaxed) == u32::MAX) {
             self.meter
                 .store(crate::cardmeter::begin(&self.list, crate::cardmeter::Kind::Lists).raw(), Ordering::Relaxed);
         }
@@ -12344,9 +12351,11 @@ impl HostList {
             }
         }
         if crate::cardmeter::pipelines() {
+        if !self.is_compute {
             // The pipeline before it ends here on the card's clock.
             crate::cardmeter::end(&self.list, crate::cardmeter::Span::from_raw(self.pipeline_meter.swap(u32::MAX, Ordering::Relaxed)));
             self.pipeline_meter.store(crate::cardmeter::begin_named(&self.list, name).raw(), Ordering::Relaxed);
+        }
         }
     }
 

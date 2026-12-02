@@ -190,16 +190,36 @@ unsafe fn buffer_barriers(list: &HostList, barriers: &[D3D12_BUFFER_BARRIER]) ->
     let Some(list7) = list.list7() else {
         return false;
     };
+    let compute_sync = D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_COPY;
+    let adjusted: Vec<D3D12_BUFFER_BARRIER>;
+    let slice = if list.is_compute() {
+        adjusted = barriers
+            .iter()
+            .map(|b| {
+                let mut c = b.clone();
+                if c.SyncBefore == D3D12_BARRIER_SYNC_ALL {
+                    c.SyncBefore = compute_sync;
+                }
+                if c.SyncAfter == D3D12_BARRIER_SYNC_ALL {
+                    c.SyncAfter = compute_sync;
+                }
+                c
+            })
+            .collect();
+        &adjusted[..]
+    } else {
+        barriers
+    };
     let group = [D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_BUFFER,
-        NumBarriers: barriers.len() as u32,
+        NumBarriers: slice.len() as u32,
         Anonymous: D3D12_BARRIER_GROUP_0 {
-            pBufferBarriers: barriers.as_ptr(),
+            pBufferBarriers: slice.as_ptr(),
         },
     }];
     // SAFETY: caller guarantees open list and live buffer resources.
     unsafe { list7.Barrier(&group) };
-    NARROW_STATS[0].fetch_add(barriers.len() as u64, Ordering::Relaxed);
+    NARROW_STATS[0].fetch_add(slice.len() as u64, Ordering::Relaxed);
     true
 }
 
@@ -396,9 +416,14 @@ unsafe fn wait_for_all(host: &Host, list: &HostList) {
     // SAFETY: the caller's.
     unsafe {
         if enhanced && let Some(list7) = list.list7() {
+            let sync = if list.is_compute() {
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_COPY
+            } else {
+                D3D12_BARRIER_SYNC_ALL
+            };
             let all = [D3D12_GLOBAL_BARRIER {
-                SyncBefore: D3D12_BARRIER_SYNC_ALL,
-                SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                SyncBefore: sync,
+                SyncAfter: sync,
                 AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
                 AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
             }];
