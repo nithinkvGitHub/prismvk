@@ -1888,7 +1888,11 @@ fn parse_port_mode(raw: Option<&str>) -> Option<bool> {
 
 fn port_on() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| {
-        parse_port_mode(std::env::var("VICTORY_PORT_CONSTANTS").ok().as_deref()).unwrap_or(false)
+        // Match `victory_gpu::port::on()` which defaults ON for non-Ampere adapters when
+        // `VICTORY_PORT_CONSTANTS` is unset: `arrange()` only reorders fresh zeroed slices
+        // (unobservable to the title) so `OpenExistingHeapFromAddress1` sees one contiguous
+        // stretch instead of `Cover::Scattered`.
+        parse_port_mode(std::env::var("VICTORY_PORT_CONSTANTS").ok().as_deref()).unwrap_or(true)
     });
     *ON
 }
