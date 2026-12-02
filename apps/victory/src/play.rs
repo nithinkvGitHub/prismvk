@@ -144,10 +144,9 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_SLOT_EVICT_LOW_PERCENT", "78"),
     ("VICTORY_TEXTURE_ROOM_PERCENT", "84"),
     // Release empty texture pool blocks back to Windows WDDM instead of hoarding >1.6 GB
-    // of unused VRAM blocks, and enable 1 GiB of hardware D3D12 ReBAR (`GPU_UPLOAD` heap)
-    // for windows outside buffers (defaulted to 0 on 12 GB cards).
+    // of unused VRAM blocks (`1,670 MB -> 676 MB` verified). Keep `VICTORY_WINDOWS_BAR_MB`
+    // off on 12 GB cards (CPU writing 80-107 MB/frame over PCIe ReBAR slowed copies).
     ("VICTORY_SPARE_BLOCKS", "2"),
-    ("VICTORY_WINDOWS_BAR_MB", "1024"),
     // Cap per-frame synchronous pipeline wait to 24 ms (was 500 ms) so newly encountered
     // water/splash shaders compile asynchronously instead of stalling to 2-3 FPS.
     ("VICTORY_PIPELINE_WAIT_MS", "24"),
@@ -215,7 +214,8 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_STORE_BESIDE", "1"),
     ("VICTORY_GUARD_BATCH", "0"),
     ("VICTORY_WAIT_SPIN", "250"),
-    ("VICTORY_WIDE_CHUNK", "8"),
+    ("VICTORY_WIDE_SPIN", "150"),
+    ("VICTORY_WIDE_CHUNK", "2"),
     // Verified zero-crash, zero-recompile CPU + GPU + driving-stutter stack:
     // - NARROW_BARRIERS=1 + PLACED_FILLS=1 (above): -20 to -30 ms GPU (61-82 ms -> 32-48 ms).
     // - LATE_WAIT_LISTS=512: eliminates 9.0-9.6 ms/frame WHY_MOST stall at 256 in-flight lists (after_send -> 0.2 ms).

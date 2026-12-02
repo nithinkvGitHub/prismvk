@@ -14584,10 +14584,10 @@ impl Batch {
             largest_first(due, due_bytes);
         }
         FLUSHES[3].fetch_add(self.front_dirty.len() as u64, Ordering::Relaxed);
-        // Partition >= 1 MiB spans out of the outer scoped pass so `Shadow::take_all`'s
-        // own `wide_each_scoped` is not nested (which falls back single-threaded) and can
-        // spread large 4+ MiB copies across all worker threads instead of stalling one core.
-        const LONG_SPAN: usize = 1 << 20;
+        // Partition >= 4 MiB spans out of the outer scoped pass so `Shadow::take_all`'s
+        // own `wide_each_scoped` can spread huge copies across all workers while 1-4 MiB
+        // buffers still run in parallel across worker threads instead of serially.
+        const LONG_SPAN: usize = 4 << 20;
         let mut split = 0usize;
         for i in 0..self.front_dirty.len() {
             let (_, from, to) = self.front_dirty[i];
