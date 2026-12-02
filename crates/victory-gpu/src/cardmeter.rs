@@ -192,6 +192,12 @@ pub(crate) fn begin(list: &ID3D12GraphicsCommandList, kind: Kind) -> Span {
     if !on() {
         return Span::NONE;
     }
+    // Avoid cross-queue simultaneous-write hazards (D3D12 id=1047) on the
+    // shared timestamp read-back buffer when async compute runs in parallel
+    // with the direct queue.
+    if unsafe { list.GetType() == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE } {
+        return Span::NONE;
+    }
     let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
     let Some(m) = meter.get_or_insert_with(make) else {
         return Span::NONE;

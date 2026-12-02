@@ -2251,6 +2251,9 @@ extern "system" fn clear_rtv(
             // SAFETY: the title passes `count` rectangles, laid out as the host's.
             unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
         });
+        if list.is_compute() {
+            return;
+        }
         const RENDER_TARGET: u32 = 0x4;
         let rtv = host.rtv(Some(texture), record.desc().as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
@@ -2262,9 +2265,6 @@ extern "system" fn clear_rtv(
                     State(before as i32),
                     State(RENDER_TARGET as i32),
                 )]);
-            }
-            if list.is_compute() {
-                return;
             }
             list.list.ClearRenderTargetView(rtv, color, rects);
         }
@@ -2296,6 +2296,9 @@ extern "system" fn clear_dsv(
         let Some(list) = host_list(this) else {
             return clear_lost(3, handle, std::ptr::null());
         };
+        if list.is_compute() {
+            return;
+        }
         let Some(record) = crate::descriptor::dsv_record(handle) else {
             return clear_lost(4, handle, std::ptr::null());
         };
