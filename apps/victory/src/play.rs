@@ -143,7 +143,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_SLOT_EVICT_PERCENT", "82"),
     ("VICTORY_SLOT_EVICT_LOW_PERCENT", "78"),
     ("VICTORY_SLOT_EVICT_MB", "128"),
-    ("VICTORY_BINDLESS_IDLE_SECS", "60"),
+    ("VICTORY_BINDLESS_IDLE_SECS", "0"),
     ("VICTORY_TEXTURE_ROOM_PERCENT", "84"),
     // Release empty texture pool blocks back to Windows WDDM instead of hoarding >1.6 GB
     // of unused VRAM blocks (`1,670 MB -> 676 MB` verified). Keep `VICTORY_WINDOWS_BAR_MB`
