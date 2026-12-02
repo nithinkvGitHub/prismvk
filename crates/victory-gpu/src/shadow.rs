@@ -534,6 +534,7 @@ fn carded(shadow: &Arc<Shadow>) {
     let _ = card.me.set(Arc::downgrade(shadow));
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     carded.push(Arc::downgrade(shadow));
+    CARDED_MADE.fetch_add(1, Ordering::Release);
     if carded.len() >= 2 * KEPT.load(Ordering::Relaxed).max(1024) {
         carded.retain(|weak| weak.strong_count() > 0);
         KEPT.store(carded.len(), Ordering::Relaxed);
@@ -1350,16 +1351,86 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
 /// CPU side held the same before or not. Left out is what shaders in the air
 /// may be writing (such a copy waits for them, or is done on the card).
 pub(crate) fn send_copied(dst: usize, len: usize) {
-    for shadow in carded_copies() {
-        let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
-        let (from, to) = (dst.max(start), (dst + len).min(end));
-        if from >= to {
+    if crate::host::lean_submit() {
+        carded_reaching(dst, len, |shadow| copied_into(shadow, dst, len));
+    } else {
+        for shadow in carded_copies() {
+            copied_into(&shadow, dst, len);
+        }
+    }
+}
+
+/// [`send_copied`] for one copy in the card's memory: the part of
+/// `[dst, dst + len)` it holds, but what its pending refreshes hold.
+fn copied_into(shadow: &Shadow, dst: usize, len: usize) {
+    let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
+    let (from, to) = (dst.max(start), (dst + len).min(end));
+    if from >= to {
+        return;
+    }
+    let busy: Vec<(usize, usize)> =
+        shadow.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&(a, b)| a < to && b > from).collect();
+    for (a, b) in outside(from, to, busy) {
+        shadow.copy(a, b);
+    }
+}
+
+/// Copies noted in [`CARDED`] so far: an index of it made at a lower count
+/// is made again ([`carded_index`]).
+static CARDED_MADE: AtomicU64 = AtomicU64::new(0);
+
+/// [`CARDED`] indexed by address (`VICTORY_LEAN_SUBMIT`, ported from zortos293/XSEmu #168).
+/// Avoids O(N) linear scan over ~3,900 card copies on every title buffer copy (~1.35 ms/frame saved).
+struct CardedIndex {
+    made: u64,
+    copies: Vec<(usize, usize, std::sync::Weak<Shadow>)>,
+    reach: Vec<usize>,
+}
+
+static CARDED_INDEX: Mutex<Option<Arc<CardedIndex>>> = Mutex::new(None);
+
+fn carded_index() -> Arc<CardedIndex> {
+    let made = CARDED_MADE.load(Ordering::Acquire);
+    let mut held = CARDED_INDEX.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(index) = held.as_ref().filter(|index| index.made == made) {
+        return index.clone();
+    }
+    let mut copies: Vec<(usize, usize, std::sync::Weak<Shadow>)> = CARDED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(|weak| {
+            let shadow = weak.upgrade()?;
+            Some((shadow.start as usize, (shadow.start + shadow.len) as usize, weak.clone()))
+        })
+        .collect();
+    copies.sort_unstable_by_key(|copy| copy.0);
+    let reach = copies
+        .iter()
+        .scan(0usize, |far, copy| {
+            *far = (*far).max(copy.1);
+            Some(*far)
+        })
+        .collect();
+    let index = Arc::new(CardedIndex { made, copies, reach });
+    *held = Some(index.clone());
+    index
+}
+
+fn carded_reaching(dst: usize, len: usize, mut each: impl FnMut(&Shadow)) {
+    let index = carded_index();
+    let end = dst.saturating_add(len);
+    let before = index.copies.partition_point(|copy| copy.0 < end);
+    for i in (0..before).rev() {
+        if index.reach[i] <= dst {
+            break;
+        }
+        let (_, to, weak) = &index.copies[i];
+        if *to <= dst {
             continue;
         }
-        let busy: Vec<(usize, usize)> =
-            shadow.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&(a, b)| a < to && b > from).collect();
-        for (a, b) in outside(from, to, busy) {
-            shadow.copy(a, b);
+        if let Some(shadow) = weak.upgrade() {
+            each(&shadow);
         }
     }
 }

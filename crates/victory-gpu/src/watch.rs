@@ -852,6 +852,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             tally(11, started.elapsed().as_nanos() as u64);
         }
         if failed {
+            note_views(first, last);
             if keep_refusals() {
                 near_bits(first * PAGE, last * PAGE, |word, bit| {
                     NEAR[word].fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
@@ -920,7 +921,11 @@ fn ahead_runs(pieces: &[(usize, usize)], gap: usize) -> Vec<(usize, usize, usize
         let first = pieces[i].0;
         let mut last = pieces[i].1;
         let mut k = i + 1;
-        while k < pieces.len() && pieces[k].0 <= last + gap && last.max(pieces[k].1) - first <= AHEAD_MAX {
+        while k < pieces.len()
+            && pieces[k].0 <= last + gap
+            && last.max(pieces[k].1) - first <= AHEAD_MAX
+            && !view_in(last, pieces[k].0)
+        {
             last = last.max(pieces[k].1);
             k += 1;
         }
@@ -949,10 +954,11 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         // Not view memory known by its bits: the kernel would refuse the
         // asking (and, asked together with others, theirs).
         .filter(|r| r.0 < r.1 && !published_after_tell(r.0, r.1))
+        .filter(|r| !(flush_guarding() && guarded(r.0, r.1)))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         // Nor memory whose owner tells its writes, or known view/placeholder
         // memory that `GetWriteWatch` would always refuse.
-        .filter(|&(first, last)| !owned_in(&owned_ranges, first, last) && !not_write_watched(first, last))
+        .filter(|&(first, last)| !owned_in(&owned_ranges, first, last) && !not_write_watched(first, last) && !view_in(first, last))
         .collect();
     if pieces.len() < 2 {
         return;
@@ -1334,9 +1340,13 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
         .filter(|&&(start, end)| start < end && !published_after_tell(start, end))
+        .filter(|&&(start, end)| !(flush_guarding() && guarded(start, end)))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .filter(|&(first, last)| {
-            !ahead_contains(&ahead, first, last) && !owned_in(&owned_ranges, first, last) && !not_write_watched(first, last)
+            !ahead_contains(&ahead, first, last)
+                && !owned_in(&owned_ranges, first, last)
+                && !not_write_watched(first, last)
+                && !view_in(first, last)
         })
         .collect();
     pieces.sort_unstable();
@@ -1587,6 +1597,11 @@ fn writes_with<T>(
     if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
+    // Guarded by this thread's flush, with the flush's other copies
+    // ([`guard_flush`]): the journal has it. Only for a copy's asking (`guarded == true`).
+    if guarded && let Some(now) = flushed(first, last) {
+        return Some((now, of(&journal())));
+    }
     // Memory of ours whose owner tells its writes: the journal has them.
     if owned(first, last) {
         let j = journal();
@@ -1618,7 +1633,7 @@ fn writes_with<T>(
     let mut guards_asked = false;
     // (View memory read-only by our hand, or known view/placeholder memory:
     // the kernel `GetWriteWatch` would refuse.)
-    let refused = guarded && not_write_watched(first, last);
+    let refused = (guarded && not_write_watched(first, last)) || view_in(first, last);
     let pages = match if refused { None } else { kernel_written(first, last) } {
         Some(pages) => pages,
         None => {
@@ -1973,6 +1988,153 @@ impl Bits {
 /// (`Guards::held`): nothing can be there before the runtime maps it, and
 /// it tells of that ([`title_memory_remapped`]) before the title is.
 static PUBLISHED: Bits = Bits::new();
+
+/// Blocks found to be views of a section (`MEM_MAPPED`), which `GetWriteWatch` always
+/// refuses (`VICTORY_LEAN_SUBMIT`, ported from zortos293/XSEmu #168).
+static VIEWS: Bits = Bits::new();
+
+fn forget_views(at: usize, len: usize) {
+    let end = if len != 0 { at.saturating_add(len) } else { allocation_end(at, at) };
+    VIEWS.clear_all(at / BLOCK, end.div_ceil(BLOCK));
+}
+
+fn views_known() -> bool {
+    #[cfg(test)]
+    {
+        false
+    }
+    #[cfg(not(test))]
+    {
+        crate::host::lean_submit()
+    }
+}
+
+fn view_in(first: usize, last: usize) -> bool {
+    views_known() && VIEWS.any(first, last)
+}
+
+fn note_views(first: usize, last: usize) {
+    use windows_sys::Win32::System::Memory::{MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    if !views_known() {
+        return;
+    }
+    let (start, end) = (first * BLOCK, last.saturating_mul(BLOCK));
+    let mut at = start;
+    while at < end {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) } == 0 {
+            return;
+        }
+        let (from, to) = (info.BaseAddress as usize, (info.BaseAddress as usize).saturating_add(info.RegionSize));
+        if to <= at {
+            return;
+        }
+        if info.Type == MEM_MAPPED {
+            for block in from.max(start).div_ceil(BLOCK)..to.min(end) / BLOCK {
+                VIEWS.set(block);
+            }
+        }
+        at = to;
+    }
+}
+
+/// Whether a flush's copies of view memory are guarded together before any
+/// of them is taken (`VICTORY_LEAN_SUBMIT`).
+pub(crate) fn flush_guarding() -> bool {
+    crate::host::lean_submit()
+}
+
+/// What a flush's guarding pass found ([`guard_flush`]): sorted disjoint page
+/// ranges guarded together, each with the asking number it was noted under.
+pub(crate) struct Flushed {
+    ranges: Vec<(usize, usize, u64)>,
+}
+
+impl Flushed {
+    fn covering(&self, first: usize, last: usize) -> Option<u64> {
+        let i = self.ranges.partition_point(|&(a, ..)| a <= first);
+        let &(_, end, now) = self.ranges.get(i.checked_sub(1)?)?;
+        (last <= end).then_some(now)
+    }
+}
+
+thread_local! {
+    static ANSWERING: std::cell::Cell<*const Flushed> = const { std::cell::Cell::new(std::ptr::null()) };
+}
+
+pub(crate) struct Answering<'a> {
+    before: *const Flushed,
+    _flushed: std::marker::PhantomData<&'a Flushed>,
+}
+
+impl Drop for Answering<'_> {
+    fn drop(&mut self) {
+        ANSWERING.set(self.before);
+    }
+}
+
+pub(crate) fn answering(flushed: Option<&Flushed>) -> Answering<'_> {
+    let before = ANSWERING.get();
+    if let Some(f) = flushed {
+        ANSWERING.set(f);
+    }
+    Answering { before, _flushed: std::marker::PhantomData }
+}
+
+fn flushed(first: usize, last: usize) -> Option<u64> {
+    let f = ANSWERING.get();
+    if f.is_null() {
+        return None;
+    }
+    // SAFETY: set by an `Answering` alive on this thread, borrowing `f`.
+    let f = unsafe { &*f };
+    f.covering(first, last)
+}
+
+/// Guards `ranges` (a flush's copies of view memory) all at once before any
+/// worker thread takes them, merging overlapping ranges into single `VirtualProtect`
+/// calls and answering workers lock-free via [`answering`].
+pub(crate) fn guard_flush(ranges: impl IntoIterator<Item = (usize, usize)>) -> Option<Flushed> {
+    if !flush_guarding() || !light() {
+        return None;
+    }
+    let pieces: Vec<(usize, usize)> = ranges
+        .into_iter()
+        .filter(|&(start, end)| start < end && !published(start, end))
+        .map(|(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .filter(|&(first, last)| !owned(first, last))
+        .collect();
+    let pieces = merged(pieces);
+    if pieces.is_empty() {
+        return None;
+    }
+    let mut guarded = Vec::with_capacity(pieces.len());
+    for (first, last) in pieces {
+        if soft().is_none() {
+            materialize(first * PAGE, (last - first) * PAGE);
+        }
+        let _range = Asking::hold(first, last);
+        let Some(written) = guard(first * PAGE, last * PAGE) else {
+            continue;
+        };
+        let now = {
+            let mut j = journal_mut();
+            let now = next_asking();
+            for &page in &written {
+                j.note(page, WHOLE, now);
+            }
+            now
+        };
+        if light() {
+            publish_range(first, last);
+        }
+        guarded.push((first, last, now));
+    }
+    if guarded.is_empty() {
+        return None;
+    }
+    Some(Flushed { ranges: guarded })
+}
 
 /// The blocks read-only by our hand, or about to be: set under the guards'
 /// lock ahead of the protection, cleared under it when the block is open
@@ -2545,6 +2707,7 @@ pub fn title_placeholder_reserved(at: usize, len: usize) {
     if len == 0 {
         return;
     }
+    forget_views(at, len);
     PLACEHOLDERS.lock().unwrap_or_else(|e| e.into_inner()).insert(at, at.saturating_add(len));
 }
 
@@ -4412,6 +4575,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    forget_views(at, len);
     let ro_len = if len != 0 {
         len
     } else if crate::shadow::has_gpu_readonly_from(at) {
@@ -4500,6 +4664,7 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static,
     // asking anyway. (A bit left would keep a hole mapped there from being
     // known by its bits.)
     BESIDE.clear_all(range.start, range.end);
+    VIEWS.clear_all(range.start, range.end);
     let absent: Vec<usize> = g.absent.range(range.clone()).collect();
     for block in absent {
         g.absent.remove(block);

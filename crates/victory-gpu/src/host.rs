@@ -5348,6 +5348,16 @@ pub(crate) fn off_line() -> bool {
 /// A published submission is sent or the host fails: the sender alone takes
 /// from [`SENDS`] and does every one; a failed send or signal, a lost card or
 /// a panic on it is [`fail`], as on the one thread before.
+/// `VICTORY_LEAN_SUBMIT`: on by default (`=0` turns it off). Enables:
+/// - `CardedIndex` O(log N) address lookup for `send_copied()` (shadow.rs)
+/// - `guard_flush` + `answering` merged per-flush view-memory guarding (watch.rs + host.rs)
+/// - `VIEWS` bitmap skipping refused `GetWriteWatch` syscalls on `MEM_MAPPED` views (watch.rs)
+/// Ported from zortos293/XSEmu #168.
+pub(crate) fn lean_submit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LEAN_SUBMIT").is_none_or(|v| v != "0"))
+}
+
 fn split_send() -> bool {
     // With `VICTORY_AB` naming it (diagnostics builds) it goes on and off
     // while the title runs; a submission sent here first waits for those
@@ -14600,9 +14610,16 @@ impl Batch {
         let chunk = crate::shadow::wide_chunk();
         let (small, large) = self.front_dirty.split_at(split);
         let spans = &self.spans;
+        let flushed = crate::watch::guard_flush(
+            self.front_dirty
+                .iter()
+                .filter(|&&(idx, ..)| spans[idx].0.guarded_copy())
+                .map(|&(_, from, to)| (from, to)),
+        );
         let span_chunks = small.len().div_ceil(chunk);
         if !due.is_empty() || span_chunks > 0 {
             crate::shadow::wide_each_scoped(due.len() + span_chunks, 1, &|lo, hi| {
+                let _answer = crate::watch::answering(flushed.as_ref());
                 for job in lo..hi {
                     // The textures first: they are the longer pieces (one per claim).
                     let Some(ci) = job.checked_sub(due.len()) else {
@@ -14617,8 +14634,11 @@ impl Batch {
                 }
             });
         }
-        for &(idx, from, to) in large {
-            Self::update(&spans[idx].0, from, to);
+        {
+            let _answer = crate::watch::answering(flushed.as_ref());
+            for &(idx, from, to) in large {
+                Self::update(&spans[idx].0, from, to);
+            }
         }
         FRONT[2].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if ahead {
@@ -14673,7 +14693,9 @@ impl Batch {
             return;
         }
         let before = PREPARING[0].load(Ordering::Relaxed);
+        let flushed = crate::watch::guard_flush(due.iter().filter(|r| r.0.guarded_copy()).map(|r| (r.1, r.2)));
         crate::shadow::wide_each_scoped(due.len(), crate::shadow::wide_chunk(), &|lo, hi| {
+            let _answer = crate::watch::answering(flushed.as_ref());
             for (shadow, from, to) in &due[lo..hi] {
                 Self::update(shadow, *from, *to);
             }
@@ -14859,6 +14881,7 @@ impl Batch {
             lap = std::time::Instant::now();
         }
         let check_noop = light && self.refreshes.len() > FEW && !sifted && !batch;
+        let flushed = crate::watch::guard_flush(self.refreshes.iter().filter(|r| r.0.guarded_copy()).map(|r| (r.1, r.2)));
         if wide_refresh() && self.refreshes.len() >= 4 {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
@@ -14876,6 +14899,7 @@ impl Batch {
                 let ahead_snap = &self.ahead_snap;
                 let grain = if check_noop { MANY_CHUNK } else { crate::shadow::wide_chunk() };
                 crate::shadow::wide_each_scoped(self.refreshes.len(), grain, &|lo, hi| {
+                    let _answer = crate::watch::answering(flushed.as_ref());
                     let mut noops = 0u64;
                     for (shadow, from, to) in &self.refreshes[lo..hi] {
                         if check_noop && shadow.nothing_new_with(ahead_snap, *from, *to - *from) {
@@ -14900,6 +14924,7 @@ impl Batch {
             let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
             PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
         } else if check_noop {
+            let _answer = crate::watch::answering(flushed.as_ref());
             if !snapped {
                 crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
             }
@@ -14917,6 +14942,7 @@ impl Batch {
             }
             self.refreshes.clear();
         } else {
+            let _answer = crate::watch::answering(flushed.as_ref());
             for (shadow, from, to) in self.refreshes.drain(..) {
                 Self::update(&shadow, from, to);
             }
