@@ -11861,6 +11861,7 @@ impl HostList {
     /// records the barrier: for textures that are not a title resource's
     /// host copy (colour twins) and for the copies between the two.
     fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
+        crate::list::flush_batched_barriers(self);
         let mut wanted = legal_for(copy.flags(), wanted);
         if self.is_compute {
             wanted = legal_compute_state(wanted);

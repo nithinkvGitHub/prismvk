@@ -1434,15 +1434,113 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     0
 }
 
+#[cfg(windows)]
+thread_local! {
+    /// Active scoped barrier batch for `ensure_state`: `(host_list_ptr, pending_barriers)`.
+    /// Consecutive `ensure_state` transitions on the same list within a `batch_barriers`
+    /// scope are merged and flushed in a single `barstat::rb` call right before the draw/dispatch.
+    static BARRIER_BATCH: std::cell::RefCell<(usize, Vec<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER>)> =
+        const { std::cell::RefCell::new((0, Vec::new())) };
+}
+
+/// Flushes any queued `ensure_state` transition barriers for `list` in one batched
+/// `ResourceBarrier` call. Safe to call when no batch is active (O(1) fast path).
+#[cfg(windows)]
+pub(crate) fn flush_batched_barriers(list: &crate::host::HostList) {
+    let ptr = std::ptr::from_ref(list) as usize;
+    BARRIER_BATCH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard.0 == ptr && !guard.1.is_empty() {
+            // SAFETY: open host list and live resources queued by `ensure_state`.
+            unsafe { crate::barstat::rb(&list.list, &guard.1) };
+            guard.1.clear();
+        }
+    });
+}
+
+/// Runs `f` with `ensure_state` transition barriers on `list` coalesced into a single
+/// batched `ResourceBarrier` call flushed on scope exit (including early returns).
+#[cfg(windows)]
+pub(crate) fn batch_barriers<R>(list: &crate::host::HostList, f: impl FnOnce() -> R) -> R {
+    struct Flush<'a> {
+        list: &'a crate::host::HostList,
+        prev_ptr: usize,
+    }
+    impl Drop for Flush<'_> {
+        fn drop(&mut self) {
+            flush_batched_barriers(self.list);
+            BARRIER_BATCH.with(|cell| {
+                cell.borrow_mut().0 = self.prev_ptr;
+            });
+        }
+    }
+    let ptr = std::ptr::from_ref(list) as usize;
+    let prev_ptr = BARRIER_BATCH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let prev = guard.0;
+        if prev != 0 && prev != ptr && !guard.1.is_empty() {
+            // Nested call on a different list: never mix lists; inner will flush immediately.
+            return prev;
+        }
+        guard.0 = ptr;
+        prev
+    });
+    if prev_ptr != 0 && prev_ptr != ptr {
+        return f();
+    }
+    let _guard = Flush { list, prev_ptr };
+    f()
+}
+
 /// Moves a title texture's host copy to `state` in the list, if needed.
 #[cfg(windows)]
 pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) {
-    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_STATES as State,
+    };
+    use windows::core::Interface;
     if let Some((texture, before)) = list.transition(resource, state) {
         let state = crate::host::legal_state_for_list(list.is_compute(), texture, state);
+        if before == state {
+            return;
+        }
         let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
-        // SAFETY: an open list and a live texture.
-        unsafe { crate::barstat::rb(&list.list, &[barrier]) };
+        let ptr = std::ptr::from_ref(list) as usize;
+        let unqueued = BARRIER_BATCH.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            if guard.0 != ptr {
+                return Some(barrier);
+            }
+            // Merge consecutive transitions on the same resource (`A -> B` + `B -> C` => `A -> C`)
+            // and drop redundant no-ops (`A -> A`) inside the same batch window.
+            let raw = texture.as_raw();
+            if let Some(pos) = guard.1.iter().rposition(|b| {
+                b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION
+                    && unsafe {
+                        b.Anonymous
+                            .Transition
+                            .pResource
+                            .as_ref()
+                            .is_some_and(|r| r.as_raw() == raw)
+                    }
+            }) {
+                let first_before = unsafe { guard.1[pos].Anonymous.Transition.StateBefore.0 as u32 };
+                if first_before == state {
+                    guard.1.remove(pos);
+                } else {
+                    unsafe {
+                        (*guard.1[pos].Anonymous.Transition).StateAfter = State(state as i32);
+                    }
+                }
+            } else {
+                guard.1.push(barrier);
+            }
+            None
+        });
+        if let Some(barrier) = unqueued {
+            // SAFETY: an open list and a live texture.
+            unsafe { crate::barstat::rb(&list.list, &[barrier]) };
+        }
     }
 }
 

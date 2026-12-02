@@ -2784,35 +2784,37 @@ impl State {
             unsafe { l.IASetIndexBuffer(Some(&view)) };
         }
         const RENDER_TARGET: u32 = 0x4;
-        if !self.targets_synced {
-            for &t in &self.targets {
-                crate::list::ensure_state(list, t as This, RENDER_TARGET);
-            }
-            self.targets_synced = true;
-        }
-        if self.depth != 0 {
-            // A depth texture shaders also write: what they wrote, first.
-            list.twin_use(self.depth as This, false, true);
-            // A view that writes neither plane keeps the texture readable:
-            // the depth read state, together with the shader read states
-            // if this draw's shaders read the same texture (the write state
-            // put it out of the state those views need, and a move to it
-            // and back for every such draw).
-            let state = if self.depth_state == DEPTH_READ {
-                let (tested, read) = TESTED_DEPTH.get();
-                if read && tested == self.depth {
-                    DEPTH_READ | SHADER_RESOURCE
-                } else {
-                    DEPTH_READ
+        crate::list::batch_barriers(list, || {
+            if !self.targets_synced {
+                for &t in &self.targets {
+                    crate::list::ensure_state(list, t as This, RENDER_TARGET);
                 }
-            } else {
-                DEPTH_WRITE
-            };
-            if state != self.last_depth_state {
-                crate::list::ensure_state(list, self.depth as This, state);
-                self.last_depth_state = state;
+                self.targets_synced = true;
             }
-        }
+            if self.depth != 0 {
+                // A depth texture shaders also write: what they wrote, first.
+                list.twin_use(self.depth as This, false, true);
+                // A view that writes neither plane keeps the texture readable:
+                // the depth read state, together with the shader read states
+                // if this draw's shaders read the same texture (the write state
+                // put it out of the state those views need, and a move to it
+                // and back for every such draw).
+                let state = if self.depth_state == DEPTH_READ {
+                    let (tested, read) = TESTED_DEPTH.get();
+                    if read && tested == self.depth {
+                        DEPTH_READ | SHADER_RESOURCE
+                    } else {
+                        DEPTH_READ
+                    }
+                } else {
+                    DEPTH_WRITE
+                };
+                if state != self.last_depth_state {
+                    crate::list::ensure_state(list, self.depth as This, state);
+                    self.last_depth_state = state;
+                }
+            }
+        });
         true
     }
 
@@ -2824,6 +2826,10 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        crate::list::batch_barriers(list, || self.bind_inner(list, p, compute))
+    }
+
+    fn bind_inner(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         #[cfg(feature = "diagnostics")]
         let _face = crate::facewatch::binding(p);
         #[cfg(feature = "diagnostics")]

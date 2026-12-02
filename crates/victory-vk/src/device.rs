@@ -180,8 +180,15 @@ impl VkContext {
         }
 
         let (rebar_type_index, rebar_heap_bytes) = rebar_type.ok_or(VkError::NoRebarMemory)?;
-        let (device_local_type_index, device_local_heap_bytes) =
-            device_local_type.unwrap_or((rebar_type_index, rebar_heap_bytes));
+        let (device_local_type_index, device_local_heap_bytes) = match device_local_type {
+            Some(pure) => pure,
+            None => {
+                tracing::warn!(
+                    "no pure DEVICE_LOCAL (non-HOST_VISIBLE) memory type found; falling back to ReBAR heap (DCC may be disabled)"
+                );
+                (rebar_type_index, rebar_heap_bytes)
+            }
+        };
 
         let memory = MemoryTopology {
             rebar_type_index,
