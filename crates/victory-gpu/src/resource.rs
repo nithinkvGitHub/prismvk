@@ -4125,6 +4125,23 @@ fn reclaim_dead_render_targets_with(
     (unmapped_rts, superseded_rts, slot_rts, dead_bytes)
 }
 
+/// Conservative idle threshold in milliseconds before a bindless texture slot
+/// (when `VICTORY_SAMPLED_MARKS=0` / `VICTORY_SAMPLED_EVICT=0`) becomes eligible
+/// for eviction under VRAM pressure (`VICTORY_BINDLESS_IDLE_SECS`; default 60 s,
+/// `0` disables). Keeps active foliage/props pinned while reclaiming city blocks
+/// driven past over a minute ago.
+#[cfg(windows)]
+fn bindless_idle_ms() -> Option<u64> {
+    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        let secs = std::env::var("VICTORY_BINDLESS_IDLE_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(60);
+        (secs > 0).then(|| secs.clamp(10, 600) * 1000)
+    })
+}
+
 #[cfg(windows)]
 fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -4204,6 +4221,8 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     let all = textures();
     let mut copies = Vec::new();
     let mut raws = std::collections::HashMap::new();
+    let mut long_idle_bindless = std::collections::HashSet::new();
+    let bindless_ms = bindless_idle_ms();
     let protect_ms = if over_budget { 10_000 } else { PROTECT_MS };
     for &at in all.iter() {
         // SAFETY: as in `let_go_idle`.
@@ -4223,8 +4242,12 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         if let Some((host, _)) = made.as_ref()
             && std::sync::Arc::strong_count(host) == 1
         {
+            let raw = windows::core::Interface::as_raw(&host.texture) as usize;
             copies.push((at, stamp & 0xffff_ffff, host.bytes));
-            raws.insert(windows::core::Interface::as_raw(&host.texture) as usize, at);
+            raws.insert(raw, at);
+            if bindless_ms.is_some_and(|ms| crate::host::long_ago(stamp, ms, frames)) {
+                long_idle_bindless.insert(raw);
+            }
         }
     }
     drop(all);
@@ -4238,8 +4261,13 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         let sampled_idle_ms = if over_budget { 20_000 } else { 30_000 };
         record_frame_ring(frame, now_ms, sampled_idle_ms).unwrap_or(cutoff)
     });
-    let (slots, kept, blocked, cold) =
-        crate::descriptor::evictable_slots(&raws, frame, cutoff, emergency_sampled_cutoff);
+    let (slots, kept, blocked, cold) = crate::descriptor::evictable_slots(
+        &raws,
+        frame,
+        cutoff,
+        emergency_sampled_cutoff,
+        &long_idle_bindless,
+    );
     SLOT_STATE[3].store(raws.len() as u64, Relaxed);
     SLOT_STATE[2].store(blocked, Relaxed);
     SLOT_STATE[1].store(kept, Relaxed);

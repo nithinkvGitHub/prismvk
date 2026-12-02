@@ -2157,6 +2157,7 @@ pub(crate) fn evictable_slots(
     frame: u64,
     cutoff: u64,
     emergency_sampled_cutoff: Option<u64>,
+    long_idle_bindless: &std::collections::HashSet<usize>,
 ) -> (std::collections::HashMap<usize, Vec<(usize, u32, bool)>>, u64, u64, Vec<usize>) {
     let set: std::collections::HashSet<usize> = raws.keys().copied().collect();
     let mut by_texture: std::collections::HashMap<usize, Vec<(usize, u32, bool)>> = std::collections::HashMap::new();
@@ -2178,7 +2179,14 @@ pub(crate) fn evictable_slots(
                 if lately {
                     seen.insert(raw);
                 }
-                if crate::sampled::sampled_since(index, sampled_cutoff).unwrap_or(true) {
+                // When `VICTORY_SAMPLED_MARKS=0`, `sampled_since` returns `None`: keep
+                // active/recent bindless textures protected, and only allow eviction for
+                // textures in `long_idle_bindless` (untouched for >= `VICTORY_BINDLESS_IDLE_SECS`).
+                let keep_sampled = match crate::sampled::sampled_since(index, sampled_cutoff) {
+                    Some(was_sampled) => was_sampled,
+                    None => !long_idle_bindless.contains(&raw),
+                };
+                if keep_sampled {
                     sampled.insert(raw);
                 }
                 if ok || indexed {

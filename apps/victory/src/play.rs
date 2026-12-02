@@ -136,12 +136,14 @@ const SETTINGS: &[(&str, &str)] = &[
     // are taken anew, small buffers share card memory (off since .8; on again 2026-11-28)
     // Emergency-only slot eviction at 95%/91% (paired with TEXTURE_SOFT_MB=5120 so 1440p/4K
     // high-res mips stay resident while preventing 340 ms >95% VRAM paging spikes).
-    // Phase 2 strict VRAM headroom: cap textures at 84% room / 3584 MB soft ceiling and
-    // proactively evict at 86%->78% so dedicated GDDR7 stays around 8.2-9.0 GB / 10.4 GB
-    // instead of hitting 97% and triggering WDDM silent PCIe POOL_L0 spillover (<100W TDP stall).
+    // Conservative long-idle bindless eviction: trigger at 82% VRAM -> sweep down to 78%
+    // capped at 128 MB/pass, evicting only bindless textures untouched for >= 60 s so
+    // active foliage/props never flicker while multi-block drives stay under 8.5 GB VRAM.
     ("VICTORY_SLOT_EVICT", "1"),
-    ("VICTORY_SLOT_EVICT_PERCENT", "86"),
+    ("VICTORY_SLOT_EVICT_PERCENT", "82"),
     ("VICTORY_SLOT_EVICT_LOW_PERCENT", "78"),
+    ("VICTORY_SLOT_EVICT_MB", "128"),
+    ("VICTORY_BINDLESS_IDLE_SECS", "60"),
     ("VICTORY_TEXTURE_ROOM_PERCENT", "84"),
     // Release empty texture pool blocks back to Windows WDDM instead of hoarding >1.6 GB
     // of unused VRAM blocks (`1,670 MB -> 676 MB` verified). Keep `VICTORY_WINDOWS_BAR_MB`
@@ -242,6 +244,8 @@ const KEPT: &[&str] = &[
     "VICTORY_CARD_METER",
     "VICTORY_WINDOWS_BAR_MB",
     "VICTORY_SPARE_BLOCKS",
+    "VICTORY_BINDLESS_IDLE_SECS",
+    "VICTORY_SLOT_EVICT_MB",
     "VICTORY_ASYNC_QUEUE",
     "VICTORY_CONFIG",
     "VICTORY_GAME_DIR",
