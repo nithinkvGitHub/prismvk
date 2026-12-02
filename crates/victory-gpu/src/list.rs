@@ -2262,6 +2262,9 @@ extern "system" fn clear_rtv(
                     State(RENDER_TARGET as i32),
                 )]);
             }
+            if list.is_compute() {
+                return;
+            }
             list.list.ClearRenderTargetView(rtv, color, rects);
         }
     }
