@@ -411,13 +411,18 @@ impl SharedWin32Timeline {
             ctx.device
                 .cmd_dispatch(cmd, groups[0].max(1), groups[1].max(1), groups[2].max(1));
 
-            // Make Vulkan compute writes visible to external D3D12 consumer.
+            // Phase 3: narrow synchronization2 scope (no ALL_COMMANDS / MEMORY_READ|WRITE
+            // L2 flush) — make compute UAV writes visible to compute/transfer consumers.
             let barrier = [vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
                 .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .dst_stage_mask(
+                    vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::ALL_TRANSFER,
+                )
                 .dst_access_mask(
-                    vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                    vk::AccessFlags2::SHADER_STORAGE_READ
+                        | vk::AccessFlags2::SHADER_STORAGE_WRITE
+                        | vk::AccessFlags2::TRANSFER_READ,
                 )];
             let dep = vk::DependencyInfo::default().memory_barriers(&barrier);
             ctx.device.cmd_pipeline_barrier2(cmd, &dep);
@@ -438,8 +443,17 @@ impl SharedWin32Timeline {
                 .command_buffer_infos(&cmd_info)
                 .signal_semaphore_infos(&signal_info);
 
+            // Phase 1: submit on the primary graphics queue by default to prevent
+            // cross-queue races on shared memory; opt-in async compute via
+            // `VICTORY_VK_ASYNC_COMPUTE=1`.
+            let use_async = std::env::var_os("VICTORY_VK_ASYNC_COMPUTE").is_some_and(|v| v == "1");
+            let queue = if use_async {
+                ctx.compute_queue
+            } else {
+                ctx.graphics_queue
+            };
             ctx.device
-                .queue_submit2(ctx.compute_queue, &[submit], vk::Fence::null())?;
+                .queue_submit2(queue, &[submit], vk::Fence::null())?;
         }
         Ok(())
     }

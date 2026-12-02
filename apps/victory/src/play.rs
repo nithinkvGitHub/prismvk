@@ -55,7 +55,7 @@ const FSR_FILES: [&str; 2] = ["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_
 const SETTINGS: &[(&str, &str)] = &[
     // Submission and copy machinery
     ("VICTORY_THIN", "1"),
-    ("VICTORY_JOIN_PARTS", "8"),
+    ("VICTORY_JOIN_PARTS", "16"),
     ("VICTORY_RELAY", "2"),
     ("VICTORY_RELAY_COPY", "1"),
     ("VICTORY_WIDE_BACK", "1"),
@@ -136,9 +136,13 @@ const SETTINGS: &[(&str, &str)] = &[
     // are taken anew, small buffers share card memory (off since .8; on again 2026-11-28)
     // Emergency-only slot eviction at 95%/91% (paired with TEXTURE_SOFT_MB=5120 so 1440p/4K
     // high-res mips stay resident while preventing 340 ms >95% VRAM paging spikes).
+    // Phase 2 strict VRAM headroom: cap textures at 84% room / 3584 MB soft ceiling and
+    // proactively evict at 86%->78% so dedicated GDDR7 stays around 8.2-9.0 GB / 10.4 GB
+    // instead of hitting 97% and triggering WDDM silent PCIe POOL_L0 spillover (<100W TDP stall).
     ("VICTORY_SLOT_EVICT", "1"),
-    ("VICTORY_SLOT_EVICT_PERCENT", "90"),
-    ("VICTORY_SLOT_EVICT_LOW_PERCENT", "84"),
+    ("VICTORY_SLOT_EVICT_PERCENT", "86"),
+    ("VICTORY_SLOT_EVICT_LOW_PERCENT", "78"),
+    ("VICTORY_TEXTURE_ROOM_PERCENT", "84"),
     // Cap per-frame synchronous pipeline wait to 24 ms (was 500 ms) so newly encountered
     // water/splash shaders compile asynchronously instead of stalling to 2-3 FPS.
     ("VICTORY_PIPELINE_WAIT_MS", "24"),
@@ -179,7 +183,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_WAIT_SHARE", "1"),
     ("VICTORY_QUIET_WAITS", "1"),
     ("VICTORY_COMPILE_MEMORY", "0"),
-    ("VICTORY_TEXTURE_SOFT_MB", "5120"),
+    ("VICTORY_TEXTURE_SOFT_MB", "3584"),
     // Hybrid Vulkan 1.4 + Direct RDNA2->SPIR-V 1.5 engine (vk-hybrid branch default)
     ("VICTORY_BACKEND", "vk"),
     ("VICTORY_VK_DETILE", "1"),
