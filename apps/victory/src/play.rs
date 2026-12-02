@@ -1430,7 +1430,8 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // Only with DLSS Frame Generation ready or on: its swap chain (Streamline's) is what held
     // a first run at 14 fps (#515, #574); without it a first run plays at full speed.
     let warmup_mark = if !s.contains_key("VICTORY_WARMUP_RESTART")
-        && s.get("VICTORY_FRAMEGEN").is_some_and(|v| v == "1")
+        && (s.get("VICTORY_FRAMEGEN").is_some_and(|v| v == "1")
+            || s.get("VICTORY_HW_RT").is_some_and(|v| v == "1"))
     {
         warmup_mark(&home, &program)
     } else {

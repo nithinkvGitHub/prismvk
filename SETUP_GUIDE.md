@@ -65,7 +65,7 @@ Copy-Item "E:\victory-target\release\victory.exe" "E:\victory-builds\prismvk.exe
    ```
 3. On first start:
    - Accept the prompt to download **NVIDIA DLSS / Streamline SDK** files (stored under `%LOCALAPPDATA%\victory`).
-   - With `VICTORY_HW_RT=1` enabled by default, DXR 1.1 ray-tracing shaders translate and cache automatically on the first run.
+   - With `VICTORY_HW_RT=1` enabled by default, `prismvk.exe` automatically **preloads shaders before the game UI starts** on the first run of a new build (you can also trigger it manually anytime with `.\prismvk.exe --preload`).
 4. Press **`F1`** in-game to configure:
    - **Resolution**: `1440` (or `2160` native 4K)
    - **DLSS**: `quality` (or `off` for native)
