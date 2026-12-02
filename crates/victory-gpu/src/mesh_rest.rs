@@ -173,6 +173,9 @@ fn make(device: &ID3D12Device) -> windows::core::Result<Rest> {
 /// a draw its topology: the caller sets them again. False if nothing was
 /// recorded.
 pub(crate) fn record(list: &ID3D12GraphicsCommandList) -> bool {
+    if unsafe { list.GetType() == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE } {
+        return false;
+    }
     let mode = mode();
     if mode == Mode::Off {
         return false;

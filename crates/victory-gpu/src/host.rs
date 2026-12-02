@@ -2296,6 +2296,9 @@ pub(crate) struct HostList {
     pub(crate) list: ID3D12GraphicsCommandList,
     /// True when created as `D3D12_COMMAND_LIST_TYPE_COMPUTE` (`VICTORY_ASYNC_QUEUE=1`).
     is_compute: bool,
+    /// Set when `Close()` fails on a `COMPUTE` list so submission skips it
+    /// instead of passing an unclosed command list to `ExecuteCommandLists`.
+    close_failed: std::sync::atomic::AtomicBool,
     /// The same list as `ID3D12GraphicsCommandList7`, asked once when it was
     /// made: the narrow barriers and the placed copies use it on every
     /// submission, and each `.cast::<>()` there is a `QueryInterface`.
@@ -7989,6 +7992,7 @@ impl Host {
                 list7: list.cast::<ID3D12GraphicsCommandList7>().ok(),
                 list,
                 is_compute,
+                close_failed: std::sync::atomic::AtomicBool::new(false),
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 shared_scratch: Mutex::new(Scratch::shared()),
@@ -10588,7 +10592,9 @@ impl Host {
             {
                 lists.push(Some(prelude));
             }
-            lists.push(list.list.cast().ok());
+            if !list.close_failed.load(Ordering::Relaxed) {
+                lists.push(list.list.cast().ok());
+            }
         }
         batch.fill();
         next("submit: the last refreshes");
@@ -11416,12 +11422,15 @@ impl HostList {
                         "async compute list Close() failed — resetting empty cleanly instead of crashing"
                     );
                 }
+                self.close_failed.store(true, Ordering::Relaxed);
                 self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
                 self.deferred().copies.clear();
                 let allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = unsafe { allocator.0.Reset() };
                 let _ = unsafe { self.list.Reset(&allocator.0, None) };
-                let _ = unsafe { self.list.Close() };
+                if unsafe { self.list.Close() }.is_ok() {
+                    self.close_failed.store(false, Ordering::Relaxed);
+                }
             } else {
                 fail(format_args!(
                     "a host command list (compute={}) did not close ({e}): a command recorded into it was invalid",
@@ -11564,6 +11573,7 @@ impl HostList {
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
         self.changed_something();
+        self.close_failed.store(false, Ordering::Relaxed);
         self.holding.store(false, Ordering::Relaxed);
         self.has_placed.store(false, Ordering::Relaxed);
         self.mesh_bound.store(false, Ordering::Relaxed);
