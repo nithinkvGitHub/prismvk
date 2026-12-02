@@ -112,6 +112,7 @@ const SETTINGS: &[(&str, &str)] = &[
     // Keep HW_RT and WATER_LIGHT opt-in via F1 menu: HW_RT disables UNIFIED_BACK (+40 MB/frame
     // readbacks, -30 FPS & +600 MB VRAM) and WATER_LIGHT produces 32-lane wave block noise on NVIDIA.
     ("VICTORY_COMPUTE_FAST", "0"),
+    ("VICTORY_PORT_CONSTANTS", "0"),
     // Light without the title's ray tracing (balanced bounce + clean clamped specular reflections)
     ("VICTORY_AMBIENT", "0.82"),
     ("VICTORY_AMBIENT_AIR", "1"),

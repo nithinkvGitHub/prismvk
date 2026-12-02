@@ -47,7 +47,7 @@ cargo build --release -p victory
 
 # Stage the binary (do not overwrite a running prismvk.exe)
 New-Item -ItemType Directory -Force -Path "E:\victory-builds" | Out-Null
-Copy-Item "E:\victory-target\release\victory.exe" "E:\victory-builds\prismvk.exe" -Force
+Copy-Item "E:\victory-target\release\prismvk.exe" "E:\victory-builds\prismvk.exe" -Force
 ```
 
 ---
