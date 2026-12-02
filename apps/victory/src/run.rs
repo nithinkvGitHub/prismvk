@@ -778,6 +778,14 @@ pub fn run(
             }
         }
     }
+    // Optional title LOD & small-object culling overrides (`VICTORY_LOD_SCALE`,
+    // `VICTORY_SMALL_CULL`, `VICTORY_VEHICLE_LOD_BIAS`; each off unless set).
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and no title thread runs yet.
+        unsafe { victory_loader::detail::apply_asked(image.base(), size) };
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
