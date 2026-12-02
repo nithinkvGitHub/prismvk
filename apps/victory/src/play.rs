@@ -143,6 +143,11 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_SLOT_EVICT_PERCENT", "86"),
     ("VICTORY_SLOT_EVICT_LOW_PERCENT", "78"),
     ("VICTORY_TEXTURE_ROOM_PERCENT", "84"),
+    // Release empty texture pool blocks back to Windows WDDM instead of hoarding >1.6 GB
+    // of unused VRAM blocks, and enable 1 GiB of hardware D3D12 ReBAR (`GPU_UPLOAD` heap)
+    // for windows outside buffers (defaulted to 0 on 12 GB cards).
+    ("VICTORY_SPARE_BLOCKS", "2"),
+    ("VICTORY_WINDOWS_BAR_MB", "1024"),
     // Cap per-frame synchronous pipeline wait to 24 ms (was 500 ms) so newly encountered
     // water/splash shaders compile asynchronously instead of stalling to 2-3 FPS.
     ("VICTORY_PIPELINE_WAIT_MS", "24"),
@@ -234,6 +239,10 @@ const KEPT: &[&str] = &[
     "VICTORY_ADAPTER",
     "VICTORY_BACKEND",
     "VICTORY_D3D12_DEBUG",
+    "VICTORY_CARD_METER",
+    "VICTORY_WINDOWS_BAR_MB",
+    "VICTORY_SPARE_BLOCKS",
+    "VICTORY_ASYNC_QUEUE",
     "VICTORY_CONFIG",
     "VICTORY_GAME_DIR",
     "VICTORY_CACHE_DIR",
