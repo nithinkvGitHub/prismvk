@@ -151,7 +151,7 @@ const SETTINGS: &[(&str, &str)] = &[
     // - GPU_DETILE=1: offloads 4KB_S + 64KB_D texture detiling (~8.8 MB/frame) to GPU compute.
     // - CARD_STEPS_JOIN=4096: coalesces adjacent constant-buffer fills into single copies.
     // - LAND_SKIP=1: skips re-fetching GPU readback pieces already held by an earlier fetch.
-    ("VICTORY_NARROW_BARRIERS", "1"),
+    ("VICTORY_NARROW_BARRIERS", "place"),
     ("VICTORY_PLACED_FILLS", "1"),
     ("VICTORY_GPU_DETILE", "1"),
     ("VICTORY_CARD_STEPS_JOIN", "4096"),
@@ -200,13 +200,12 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_GUARD_BATCH", "0"),
     ("VICTORY_WAIT_SPIN", "250"),
     ("VICTORY_WIDE_CHUNK", "8"),
-    // Verified zero-recompile CPU & list-close wins (keeps full shader cache intact):
-    // - CLOSE_LEAN=1: skips per-list diagnostic note copies & redundant indirect-scratch barriers (230+ lists/frame).
+    // Verified zero-recompile CPU & queue wins (keeps full shader cache & car lighting intact):
     // - LATE_WAIT_LISTS=512: eliminates 9.0-9.6 ms/frame WHY_MOST stall at 256 in-flight lists (after_send -> 0.2 ms).
-    // - SWEEP_AHEAD=1: moves 3.9-5.3 ms resource sweep off synchronous submission lock.
-    ("VICTORY_CLOSE_LEAN", "1"),
+    // - QUEUE_CENSUS=1 + ASYNC_QUEUE=plan: measures exact DIRECT vs COMPUTE queue split & handoffs for Async Compute.
     ("VICTORY_LATE_WAIT_LISTS", "512"),
-    ("VICTORY_SWEEP_AHEAD", "1"),
+    ("VICTORY_QUEUE_CENSUS", "1"),
+    ("VICTORY_ASYNC_QUEUE", "plan"),
 ];
 
 /// Settings a start keeps from its surroundings; every other
