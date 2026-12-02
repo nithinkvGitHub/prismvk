@@ -185,3 +185,89 @@ fn every_opcode_translate_or_refuse_never_panic() {
         panics.join("\n")
     );
 }
+
+#[test]
+#[ignore = "profiles hot GTA 6 compute shaders from VICTORY_KNOWN_SHADERS"]
+fn profile_hot_compute_shaders_from_known_cache() {
+    let Some(path) = std::env::var_os("VICTORY_KNOWN_SHADERS") else {
+        eprintln!("VICTORY_KNOWN_SHADERS not set");
+        return;
+    };
+    let bytes = std::fs::read(&path).expect("read known-shaders.bin");
+    let hot: &[&str] = &[
+        "3b471c122be79b3e",
+        "9146291b38ea9ce1",
+        "764ca63daec9c616",
+        "87bf9e3f2bf2f052",
+        "0184869d6e47e5fa",
+        "037ba4fa5aecbf89",
+        "2dc364df5d3278b8",
+        "34fb51b8a0312e82",
+        "03c01507703d7449",
+        "44fdeb707f882b7d",
+        "0a5d4f9047b3dce4",
+        "08055d95e9ee79c0",
+        "00e6aef268b1ef81",
+    ];
+    let (mut total_cs, mut wave64_cs, mut vgpr_over_126, mut vgpr_over_96) = (0u32, 0u32, 0u32, 0u32);
+    let (mut has_legacy_mul, mut has_trig, mut has_wide_load) = (0u32, 0u32, 0u32);
+    let mut pos = 0usize;
+    while pos + 37 <= bytes.len() {
+        let hash = &bytes[pos + 1..pos + 9];
+        let len = u32::from_le_bytes(bytes[pos + 33..pos + 37].try_into().unwrap()) as usize;
+        pos += 37;
+        let Some(container) = bytes.get(pos..pos + len) else { break };
+        pos += len;
+        let Ok(c) = crate::dxbc::Container::parse(container) else { continue };
+        let Some(part) = c.part(crate::dxbc::FourCC::DXIL).or(c.part(crate::dxbc::FourCC::ACCC)) else {
+            continue;
+        };
+        let Ok(natives) = crate::native_programs(part.data) else { continue };
+        let short: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        for n in natives.iter().filter(|n| n.stage == HwStage::Cs) {
+            total_cs += 1;
+            if n.wave64 {
+                wave64_cs += 1;
+                if n.vgprs > 126 {
+                    vgpr_over_126 += 1;
+                }
+                if n.vgprs > 96 {
+                    vgpr_over_96 += 1;
+                }
+            }
+            let (mut lmul, mut trig, mut wload, mut inst_cnt) = (0u32, 0u32, 0u32, 0u32);
+            if let Ok(insts) = gfx10::decode(&n.code) {
+                inst_cnt = insts.len() as u32;
+                for i in &insts {
+                    if let Some(nm) = i.name() {
+                        if nm.contains("mul_legacy") || nm.contains("mad_legacy") || nm.contains("fma_legacy") {
+                            lmul += 1;
+                        }
+                        if nm.contains("sin_f32") || nm.contains("cos_f32") {
+                            trig += 1;
+                        }
+                        if nm.contains("load_dwordx4") || nm.contains("load_dwordx3") || nm.contains("load_dwordx2") {
+                            wload += 1;
+                        }
+                    }
+                }
+            }
+            if lmul > 0 { has_legacy_mul += 1; }
+            if trig > 0 { has_trig += 1; }
+            if wload > 0 { has_wide_load += 1; }
+            if hot.contains(&short.as_str()) {
+                let threads = match n.io {
+                    crate::native::StageIo::Cs(cs) => cs.threads,
+                    _ => [0, 0, 0],
+                };
+                eprintln!(
+                    "HOT CS {short}: wave64={} vgprs={} threads={:?} insts={} legacy_mul={} trig={} wide_load={}",
+                    n.wave64, n.vgprs, threads, inst_cnt, lmul, trig, wload
+                );
+            }
+        }
+    }
+    eprintln!(
+        "CS CENSUS: total={total_cs} wave64={wave64_cs} wave64_vgpr>126={vgpr_over_126} wave64_vgpr>96={vgpr_over_96} legacy_mul={has_legacy_mul} trig={has_trig} wide_load={has_wide_load}"
+    );
+}

@@ -133,7 +133,19 @@ enum Stop {
     Fail(ShaderError),
 }
 
+thread_local! {
+    /// True while lowering a compute shader (`HwStage::Cs`) on this thread.
+    static COMPUTE_STAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            COMPUTE_STAGE.set(self.0);
+        }
+    }
+    let _guard = Reset(COMPUTE_STAGE.replace(parts.native.stage == HwStage::Cs));
     lower_counted(parts, counted_in_threads(parts))
 }
 
@@ -1045,7 +1057,12 @@ pub(super) fn host_rdna() -> u32 {
     if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) {
         super::rdna_float()
     } else if HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed) {
-        super::host_float()
+        let base = super::host_float();
+        if base != 0 && COMPUTE_STAGE.get() && super::compute_fast() {
+            base | super::rdna::LEGACY_PLAIN | super::rdna::TRIG_PLAIN
+        } else {
+            base
+        }
     } else {
         0
     }
@@ -7855,7 +7872,10 @@ impl<'a> Lower<'a> {
     /// to four of them (`bitcode::opt::WIDE` of `VICTORY_SHADER_OPT`), not
     /// by a call each.
     fn wide_loads() -> bool {
-        super::shader_opt() & super::bitcode::opt::WIDE != 0
+        (super::shader_opt() & super::bitcode::opt::WIDE != 0)
+            || (COMPUTE_STAGE.get()
+                && HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
+                && super::compute_fast())
     }
 
     /// `count` dwords from byte `addr` on of the raw view `h`, as integers,

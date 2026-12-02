@@ -206,7 +206,6 @@ const SETTINGS: &[(&str, &str)] = &[
     // - WAIT_RESIDENT=textures + TEXSPK_PASS_MS=8 + TEXTURE_STAGE_MS=12: 31.7 ms CPU, 100% GPU fed, zero 548 ms driving hitches.
     ("VICTORY_LATE_WAIT_LISTS", "512"),
     ("VICTORY_WAIT_RESIDENT", "textures"),
-    ("VICTORY_ASYNC_QUEUE", "1"),
 ];
 
 /// Settings a start keeps from its surroundings; every other

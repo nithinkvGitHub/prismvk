@@ -559,6 +559,17 @@ pub const HOST_FLOAT_EXTENDED: u32 = HOST_FLOAT_ALL | rdna::LEGACY_PLAIN | rdna:
 /// [`host_float`] when unset.
 pub const HOST_FLOAT_DEFAULT: u32 = HOST_FLOAT_ALL;
 
+/// Compute-only NVIDIA fast-math + 128-bit coalesced load optimization
+/// (`VICTORY_COMPUTE_FAST=0` turns it off; default ON on NVIDIA).
+/// Enables `LEGACY_PLAIN` (1-op `fmul`), `TRIG_PLAIN` (3-op native `sin`/`cos`),
+/// and `WIDE` (128-bit coalesced `BufferLoad`) strictly for `HwStage::Cs`
+/// compute shaders so graphics pipelines stay 100% cached while hot compute
+/// shaders drop thousands of DXIL ops and scalar loads.
+pub fn compute_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COMPUTE_FAST").is_none_or(|v| v != "0"))
+}
+
 /// The bits of [`rdna_float`].
 pub mod rdna {
     /// `v_max_f32` and the like: the host's FMax and FMin, without the code
@@ -1120,7 +1131,11 @@ fn emit_strict(
                 // and the approximate ones, the program folded: foliage flickered from an
                 // empty shader cache with folding off and those forms taken (v2026.11.29.02).
                 // `VICTORY_WAVE_FOLDED=0` leaves this out.
-                if !crate::fold::enabled() && crate::fold::last_resort() && fold_named(c) {
+                if !crate::fold::enabled()
+                    && crate::fold::last_resort()
+                    && fold_named(c)
+                    && crate::fold::fits_host_regs(native.vgprs)
+                {
                     let r = folded(c, native, why);
                     if why {
                         match &r {
