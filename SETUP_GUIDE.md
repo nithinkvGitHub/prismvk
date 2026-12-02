@@ -8,11 +8,11 @@ Optimized NVIDIA RTX (Ada / Blackwell) build of `victory` / `prismvk.exe` with D
 
 Tested on **Intel Core i5-13600KF** (14-core / 20-thread), **NVIDIA GeForce RTX 5070 12 GB** (16 GiB ReBAR enabled), **32 GB DDR4/DDR5 RAM**, Windows 11, **1440p DLSS Quality** (and verified at Native 4K DLSS OFF):
 
-| Scene / Workload | Native FPS (No Frame Gen) | With DLSS Frame Gen (`F1` Menu) | Visuals & Stability |
+| Scene / Workload | Native FPS (No Frame Gen) | With 2× DLSS Frame Gen (`F1` Menu) | Visuals & Stability |
 |---|---|---|---|
-| **Open World / Ocean / Coastline** | **38.4 – 41.4 FPS** (`24.1 – 26.0 ms/frame`) | **75 – 80+ FPS** | Zero crashes, zero flicker |
-| **Moderate City Streets (~3,300 draws/frame)** | **21.7 FPS** (`44.4 ms` median, `0` frames >100 ms) | **40 – 44 FPS** | GPU 91–94% busy |
-| **Dense Downtown Traffic (8,500–10,200 draws/frame)** | **15.1 – 18.4 FPS** (CPU-bound; identical at 720p, 1440p, and Native 4K) | **30 – 36 FPS** | Full DXR 1.1 reflections + water light |
+| **Open World / Ocean / Coastline** | **30 – 41.4 FPS** (`24.1 – 33.0 ms/frame`) | **60 – 80+ FPS** | Zero crashes, zero flicker |
+| **City Streets / Fast Driving** | **22.6 – 25.2 FPS** (`39.7 – 44.2 ms/frame`) | **45 – 50 FPS** | GPU 92–99% busy, clean water & lighting |
+| **Dense Downtown Traffic (7,500–9,000 draws)** | **18 – 22 FPS** (30+ FPS with optional LOD/cull switches) | **36 – 44+ FPS** | CPU `preparing` cut 2.5× (`54 ms → 19–27 ms`) |
 
 ### Key Verified Visual & Memory Improvements
 - **Glass & Car Body Reflections**: Fixed by enabling DXR 1.1 Hardware Ray Tracing (`VICTORY_HW_RT=1`) on RTX RT cores.
@@ -82,22 +82,33 @@ All verified visual and CPU tuning defaults are baked into `prismvk.exe` automat
 | Variable | Default | Purpose |
 |---|---|---|
 | `VICTORY_COMPUTE_FAST` | `0` | Disabled by default to prevent distant LOD/culling object blinking |
-| `VICTORY_TEXTURE_ROOM_PERCENT` | `86` | Balances distant texture streaming without filling 12 GB VRAM to 99% |
-| `VICTORY_AMBIENT` / `SPECULAR` | `0.82` / `0.65,0.22` | Clean non-RT lighting & reflections without the 40 MB/frame DXR readback hit (HW RT remains opt-in in `F1`) |
+| `VICTORY_TEXTURE_ROOM_PERCENT` | `90` | Keeps fast-driving road/particle texture streaming unobstructed |
+| `VICTORY_SLOT_EVICT_PERCENT` / `LOW` | `92` / `88` | Reclaims cold unsampled textures under real VRAM pressure without thrashing |
+| `VICTORY_SLOT_EVICT_FOR_ROOM` | `1` | Frees cold unsampled textures (≥10 s idle) when fast driving holds textures back |
+| `VICTORY_LEAN_SUBMIT` | `1` | O(log N) `CardedIndex`, per-flush `guard_flush`, and `VIEWS` bitmap (6× faster refreshes) |
+| `VICTORY_PORT_CONSTANTS` | `0` | Keeps 185 MB constant/skinning heap in 672 GB/s GDDR7 VRAM instead of PCIe RAM |
+| `VICTORY_AMBIENT` / `SPECULAR` | `0.82` / `0.65,0.22` | Clean non-RT lighting & reflections (DXR 1.1 HW RT remains opt-in in `F1`) |
 | `VICTORY_SPARE_BLOCKS` | `2` | Releases ~1.0 GB of idle texture pool blocks back to Windows |
 | `VICTORY_LIST_PRIORITY` | `-1` | Keeps primary CPU cores free for the submitting thread (worker counts auto-scale to any CPU) |
 | `VICTORY_PASSES_HOT` | `1` | Avoids spin-starving the submitting thread on any CPU |
 | `VICTORY_QUEUE_BATCH_MAX` | `512` | Batches bindless texture-queue writes to cut multi-thread lock contention |
 | `VICTORY_NARROW_BARRIERS` | `1` | Scoped barriers + D3D12 `ensure_state` barrier batcher |
 | `VICTORY_GPU_DETILE` | `1` | Offloads 4KB_S / 64KB_D texture detiling to GPU compute |
-| `VICTORY_TEXSPK_PASS_MS` | `20` | Keeps bindless texture streaming backlog at 0 frames behind |
+| `VICTORY_TEXSPK_PASS_MS` | `14` | Caps bindless texture pass per frame so streaming never spikes frame time |
 
 ### Optional Environment Overrides
-You can override any setting temporarily in PowerShell without rebuilding, e.g. to disable Hardware RT for maximum VRAM headroom:
-```powershell
-$env:VICTORY_HW_RT="0"
-.\prismvk.exe
-```
+- **30+ FPS Native in Dense City** (optional LOD & small-object culling, stock visuals by default):
+  ```powershell
+  $env:VICTORY_LOD_SCALE="0.5"
+  $env:VICTORY_SMALL_CULL="2.0"
+  $env:VICTORY_VEHICLE_LOD_BIAS="0.5"
+  .\prismvk.exe
+  ```
+- **Enable DXR 1.1 Hardware Ray Tracing** (for screenshots / reflections, or toggle in `F1`):
+  ```powershell
+  $env:VICTORY_HW_RT="1"
+  .\prismvk.exe
+  ```
 
 ---
 

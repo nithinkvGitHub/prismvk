@@ -74,7 +74,7 @@ const SETTINGS: &[(&str, &str)] = &[
     // Aggressive texture streaming budget (20 ms pass / 28 ms stage) + immediate
     // display (`SHOW_NEW_LATER=0`) so moving objects/views load ASAP without 86-frame
     // backlogs while still preventing 90 ms single-frame hitches.
-    ("VICTORY_TEXSPK_PASS_MS", "28"),
+    ("VICTORY_TEXSPK_PASS_MS", "14"),
     ("VICTORY_PASSES_HOT", "1"),
     // The layer's threads a frame waits for, above normal priority (foxhound: cutscene worst second 74.8 -> 63.8 ms)
     ("VICTORY_HELPER_PRIORITY", "1"),
@@ -89,7 +89,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_TEXTURE_NO_WAIT", "1"),
     // Keep texture streaming caught up during fast driving so vegetation/world textures don't stall in the queue.
     ("VICTORY_TEXTURE_CATCHUP", "1"),
-    ("VICTORY_TEXTURE_STAGE_MS", "36"),
+    ("VICTORY_TEXTURE_STAGE_MS", "20"),
     // Off again (2026-11-28) while foliage flickers in play: was "auto".
     ("VICTORY_LEVELS_ON_DEMAND", "0"),
     // Off while foliage flickers in the combined build (#1006 with wave 1, 2026-11-28).
@@ -145,8 +145,8 @@ const SETTINGS: &[(&str, &str)] = &[
     // capped at 128 MB/pass, evicting only bindless textures untouched for >= 60 s so
     // active foliage/props never flicker while multi-block drives stay under 8.5 GB VRAM.
     ("VICTORY_SLOT_EVICT", "1"),
-    ("VICTORY_SLOT_EVICT_PERCENT", "82"),
-    ("VICTORY_SLOT_EVICT_LOW_PERCENT", "78"),
+    ("VICTORY_SLOT_EVICT_PERCENT", "92"),
+    ("VICTORY_SLOT_EVICT_LOW_PERCENT", "88"),
     ("VICTORY_SLOT_EVICT_MB", "128"),
     ("VICTORY_BINDLESS_IDLE_SECS", "0"),
     ("VICTORY_TEXTURE_ROOM_PERCENT", "90"),
