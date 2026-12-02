@@ -11969,6 +11969,13 @@ impl HostList {
         depth: &std::sync::Arc<crate::resource::HostTexture>,
         twin: &crate::resource::Twin,
     ) {
+        // `record_plane_pass` uses a graphics fullscreen draw (SetGraphicsRootSignature,
+        // OMSetRenderTargets, RSSetViewports, IASetPrimitiveTopology, DrawInstanced),
+        // which is invalid on `D3D12_COMMAND_LIST_TYPE_COMPUTE` lists (D3D12 id=932).
+        // The next DIRECT prelude will publish the depth plane safely.
+        if self.is_compute {
+            return;
+        }
         const UNORDERED_ACCESS: u32 = 0x8;
         const DEPTH_WRITE: u32 = 0x10;
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
@@ -12005,6 +12012,9 @@ impl HostList {
     /// Publishes dirty twins to their depth textures for same-list or later reads.
     /// Closing a list also covers readers that index descriptors dynamically.
     fn twins_to_depth(&self, depth_planes_only: bool) {
+        if self.is_compute && depth_planes_only {
+            return;
+        }
         const SHADER_RESOURCE: u32 = 0x40 | 0x80;
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         let written: Vec<_> = twins
@@ -12015,7 +12025,9 @@ impl HostList {
                 // and only the depth plane's pass is left.
                 let copy = u.behind[0] == Some(true);
                 u.behind[0] = Some(false);
-                u.late = false;
+                if !self.is_compute || u.twin.plane.is_none() {
+                    u.late = false;
+                }
                 (u.depth.clone(), u.twin.clone(), copy)
             })
             .collect();
