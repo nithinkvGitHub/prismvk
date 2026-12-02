@@ -149,6 +149,158 @@ impl SharedWin32Buffer {
     }
 }
 
+/// A Vulkan `VkImage` + `VkImageView` backed by a zero-copy imported Win32 NT
+/// D3D12 2D texture handle (`VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT`).
+pub struct SharedWin32Image2D {
+    pub image: vk::Image,
+    pub view: vk::ImageView,
+    pub memory: vk::DeviceMemory,
+    pub width: u32,
+    pub height: u32,
+    pub format: vk::Format,
+}
+
+impl SharedWin32Image2D {
+    /// Imports a D3D12 shared 2D texture NT `HANDLE` (`D3D12_HEAP_FLAG_SHARED`)
+    /// directly as a zero-copy Vulkan `VkImage` + `VkImageView` (STORAGE + SAMPLED + TRANSFER).
+    ///
+    /// # Safety
+    /// `nt_handle` must be a valid Win32 NT handle from `ID3D12Device::CreateSharedHandle`
+    /// matching `width`, `height`, and `format`.
+    #[cfg(windows)]
+    pub unsafe fn import_d3d12_texture2d(
+        ctx: &VkContext,
+        nt_handle: *mut c_void,
+        width: u32,
+        height: u32,
+        format: vk::Format,
+    ) -> Result<Self, VkError> {
+        if !ctx.caps.has_external_memory_win32 {
+            return Err(VkError::Vk(vk::Result::ERROR_EXTENSION_NOT_PRESENT));
+        }
+        let ext_mem = ash::khr::external_memory_win32::Device::new(&ctx.instance, &ctx.device);
+        let handle_type = vk::ExternalMemoryHandleTypeFlags::D3D12_RESOURCE;
+
+        let mut ext_img_info = vk::ExternalMemoryImageCreateInfo::default()
+            .handle_types(handle_type);
+        let img_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D { width, height, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(
+                vk::ImageUsageFlags::SAMPLED
+                    | vk::ImageUsageFlags::STORAGE
+                    | vk::ImageUsageFlags::TRANSFER_SRC
+                    | vk::ImageUsageFlags::TRANSFER_DST,
+            )
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .push_next(&mut ext_img_info);
+
+        let image = unsafe { ctx.device.create_image(&img_info, None)? };
+        let reqs = unsafe { ctx.device.get_image_memory_requirements(image) };
+
+        let mut handle_props = vk::MemoryWin32HandlePropertiesKHR::default();
+        if let Err(e) = unsafe {
+            ext_mem.get_memory_win32_handle_properties(handle_type, nt_handle as vk::HANDLE, &mut handle_props)
+        } {
+            unsafe { ctx.device.destroy_image(image, None) };
+            return Err(VkError::Vk(e));
+        }
+
+        let valid_bits = reqs.memory_type_bits & handle_props.memory_type_bits;
+        let mem_props = unsafe { ctx.instance.get_physical_device_memory_properties(ctx.physical_device) };
+        let memory_type_index = (0..mem_props.memory_type_count)
+            .find(|&i| {
+                (valid_bits & (1u32 << i)) != 0
+                    && mem_props.memory_types[i as usize]
+                        .property_flags
+                        .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            })
+            .or_else(|| (0..mem_props.memory_type_count).find(|&i| (valid_bits & (1u32 << i)) != 0))
+            .ok_or_else(|| {
+                unsafe { ctx.device.destroy_image(image, None) };
+                VkError::Vk(vk::Result::ERROR_FEATURE_NOT_PRESENT)
+            })?;
+
+        let mut import_info = vk::ImportMemoryWin32HandleInfoKHR::default()
+            .handle_type(handle_type)
+            .handle(nt_handle as vk::HANDLE);
+        let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default().image(image);
+        let alloc_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(reqs.size)
+            .memory_type_index(memory_type_index)
+            .push_next(&mut import_info)
+            .push_next(&mut dedicated_info);
+
+        let memory = match unsafe { ctx.device.allocate_memory(&alloc_info, None) } {
+            Ok(m) => m,
+            Err(e) => {
+                unsafe { ctx.device.destroy_image(image, None) };
+                return Err(VkError::Vk(e));
+            }
+        };
+
+        if let Err(e) = unsafe { ctx.device.bind_image_memory(image, memory, 0) } {
+            unsafe {
+                ctx.device.free_memory(memory, None);
+                ctx.device.destroy_image(image, None);
+            }
+            return Err(VkError::Vk(e));
+        }
+
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(format)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+        let view = match unsafe { ctx.device.create_image_view(&view_info, None) } {
+            Ok(v) => v,
+            Err(e) => {
+                unsafe {
+                    ctx.device.free_memory(memory, None);
+                    ctx.device.destroy_image(image, None);
+                }
+                return Err(VkError::Vk(e));
+            }
+        };
+
+        Ok(Self {
+            image,
+            view,
+            memory,
+            width,
+            height,
+            format,
+        })
+    }
+
+    pub fn destroy(&mut self, ctx: &VkContext) {
+        if self.view != vk::ImageView::null() {
+            unsafe { ctx.device.destroy_image_view(self.view, None) };
+            self.view = vk::ImageView::null();
+        }
+        if self.image != vk::Image::null() {
+            unsafe { ctx.device.destroy_image(self.image, None) };
+            self.image = vk::Image::null();
+        }
+        if self.memory != vk::DeviceMemory::null() {
+            unsafe { ctx.device.free_memory(self.memory, None) };
+            self.memory = vk::DeviceMemory::null();
+        }
+    }
+}
+
 /// A Vulkan Timeline `VkSemaphore` backed by a zero-copy imported Win32 NT
 /// `ID3D12Fence` handle (`VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT`).
 pub struct SharedWin32Timeline {

@@ -189,6 +189,7 @@ pub fn register_guest_buffer(guest_va: u64, size_bytes: u64) {
 }
 
 pub fn record_dispatch(pipeline_hash: u64, groups: [u32; 3]) {
+    crate::vk_interop::note_compute_dispatch(pipeline_hash);
     if !is_vk_render_enabled() {
         return;
     }
@@ -236,6 +237,7 @@ pub fn on_frame_present(_hwnd: isize, _width: u32, _height: u32) {
     s.frames_presented += 1;
     s.total_barriers_coalesced += s.stream.stats_barriers_coalesced as u64;
     if s.frames_presented % 120 == 0 {
+        let (interop_live, heavy_hits, offloaded) = crate::vk_interop::telemetry_snapshot();
         info!(
             frames = s.frames_presented,
             spirv_cached = s.spirv_cache.len(),
@@ -247,7 +249,10 @@ pub fn on_frame_present(_hwnd: isize, _width: u32, _height: u32) {
             dispatches = s.total_dispatches,
             mesh_dispatches = s.total_mesh_dispatches,
             barriers_coalesced = s.total_barriers_coalesced,
-            "vk_render phase 22 async Vulkan frame bridge"
+            interop_live,
+            heavy_compute_hits = heavy_hits,
+            offloaded_dispatches = offloaded,
+            "vk_render phase 23 zero-copy Vulkan interop bridge"
         );
     }
     if pipes_ok > s.last_saved_pipes && s.last_save_time.elapsed().as_secs() >= 20 {

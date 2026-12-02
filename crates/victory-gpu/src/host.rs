@@ -1787,6 +1787,9 @@ fn create() -> anyhow::Result<Host> {
             ),
         }
         crate::pipeline::refused::read_caps(&device);
+        // Phase 23: Lazily initialize zero-copy D3D12<->PrismVK Vulkan 1.4 interop
+        // (shared VRAM buffers, Image2D, and shared GPU timeline fence) when enabled.
+        let _ = crate::vk_interop::ensure_live_offload(&device);
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();

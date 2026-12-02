@@ -31,7 +31,7 @@ pub use cmd::{BarrierBatch, CommandRing};
 pub use desc::{DescriptorBufferHeap, DescriptorSizes};
 pub use device::{QueueFamilies, VkContext, VkError};
 pub use host::{ComputeDispatchJob, VkHost};
-pub use interop::{SharedWin32Buffer, SharedWin32Timeline};
+pub use interop::{SharedWin32Buffer, SharedWin32Image2D, SharedWin32Timeline};
 pub use pipeline::ComputePipeline;
 pub use profiler::GpuProfiler;
 pub use rebar::{RebarAllocation, RebarArena};
