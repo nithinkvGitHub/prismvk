@@ -74,7 +74,7 @@ const SETTINGS: &[(&str, &str)] = &[
     // Aggressive texture streaming budget (20 ms pass / 28 ms stage) + immediate
     // display (`SHOW_NEW_LATER=0`) so moving objects/views load ASAP without 86-frame
     // backlogs while still preventing 90 ms single-frame hitches.
-    ("VICTORY_TEXSPK_PASS_MS", "20"),
+    ("VICTORY_TEXSPK_PASS_MS", "28"),
     ("VICTORY_PASSES_HOT", "1"),
     // The layer's threads a frame waits for, above normal priority (foxhound: cutscene worst second 74.8 -> 63.8 ms)
     ("VICTORY_HELPER_PRIORITY", "1"),
@@ -89,7 +89,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_TEXTURE_NO_WAIT", "1"),
     // Keep texture streaming caught up during fast driving so vegetation/world textures don't stall in the queue.
     ("VICTORY_TEXTURE_CATCHUP", "1"),
-    ("VICTORY_TEXTURE_STAGE_MS", "28"),
+    ("VICTORY_TEXTURE_STAGE_MS", "36"),
     // Off again (2026-11-28) while foliage flickers in play: was "auto".
     ("VICTORY_LEVELS_ON_DEMAND", "0"),
     // Off while foliage flickers in the combined build (#1006 with wave 1, 2026-11-28).
@@ -149,7 +149,8 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_SLOT_EVICT_LOW_PERCENT", "78"),
     ("VICTORY_SLOT_EVICT_MB", "128"),
     ("VICTORY_BINDLESS_IDLE_SECS", "0"),
-    ("VICTORY_TEXTURE_ROOM_PERCENT", "86"),
+    ("VICTORY_TEXTURE_ROOM_PERCENT", "90"),
+    ("VICTORY_SLOT_EVICT_FOR_ROOM", "1"),
     // Release empty texture pool blocks back to Windows WDDM instead of hoarding >1.6 GB
     // of unused VRAM blocks (`1,670 MB -> 676 MB` verified). Keep `VICTORY_WINDOWS_BAR_MB`
     // off on 12 GB cards (CPU writing 80-107 MB/frame over PCIe ReBAR slowed copies).
@@ -174,9 +175,9 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_LAND_SKIP", "1"),
     // Disable 5s VirtualQuery walk over 103k regions (770-893 ms kernel VAD lock stalls).
     ("VICTORY_PROCESS_MEMORY", "0"),
-    // Off: SAMPLED_EVICT=0 never consumes the marks, so SAMPLED_MARKS=1 was paying
-    // a global VRAM root-UAV write (u251) on every bindless texture sample for zero benefit.
-    ("VICTORY_SAMPLED_MARKS", "0"),
+    // On: feeds VICTORY_SLOT_EVICT_FOR_ROOM=1 so only genuinely unsampled (>=10 s idle)
+    // textures are freed when fast driving holds new road/particle textures back for room.
+    ("VICTORY_SAMPLED_MARKS", "1"),
     // Off (2026-11-28): textures it let go flickered on foliage in play.
     ("VICTORY_SAMPLED_EVICT", "0"),
     // Turn off 470 GPU timestamp queries + 235 ResolveQueryData copies/frame (set =1 to profile).
@@ -270,6 +271,7 @@ const KEPT: &[&str] = &[
     "VICTORY_QUEUE_BATCH_MAX",
     "VICTORY_PORT_CONSTANTS",
     "VICTORY_LEAN_SUBMIT",
+    "VICTORY_SLOT_EVICT_FOR_ROOM",
     "VICTORY_CONFIG",
     "VICTORY_GAME_DIR",
     "VICTORY_CACHE_DIR",

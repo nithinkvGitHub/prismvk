@@ -16992,6 +16992,17 @@ impl Meter {
                     s[1],
                     s[2]
                 );
+                if crate::resource::for_room_on() {
+                    let r = crate::resource::FOR_ROOM.each_ref().map(|a| a.load(Ordering::Relaxed));
+                    tracing::info!(
+                        "textures let go for textures held back for room (VICTORY_SLOT_EVICT_FOR_ROOM=1), since the start: \
+                         {} looks asked for {} MB, {} textures let go ({} MB)",
+                        r[0],
+                        r[1] >> 20,
+                        r[2],
+                        r[3] >> 20,
+                    );
+                }
             }
             {
                 let mode = crate::watch::page_writes();

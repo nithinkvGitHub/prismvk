@@ -4251,6 +4251,7 @@ impl State {
             once!("textures picked by index: the card has no room for more; they wait");
         }
         let mut refused = 0;
+        let mut held_bytes = 0u64;
         // Textures made from their small levels this pass for want of room
         // (`resource::make_small`), at most `SMALL_PER_PASS`.
         let mut small_made = 0u32;
@@ -4708,6 +4709,7 @@ impl State {
                         small_made += 1;
                     } else if !first_upload {
                         refused += 1;
+                        held_bytes += reserve;
                         outcome(slot_outcome::HELD);
                         if full_card_pass() {
                             // Held back for the frames of about four seconds
@@ -5009,6 +5011,7 @@ impl State {
                 None => Told::Done(again),
             });
         }
+        crate::resource::held_for_room(held_bytes);
         // Told before anything after the loop looks at the queue.
         tells.flush();
         if sync.is_none() && baking && served {

@@ -4142,6 +4142,85 @@ fn bindless_idle_ms() -> Option<u64> {
     })
 }
 
+/// Since the start, with `VICTORY_SLOT_EVICT_FOR_ROOM=1`: looks of
+/// [`slot_evict`] made for textures held back for room, bytes asked for,
+/// textures let go, and bytes let go.
+#[cfg(windows)]
+pub(crate) static FOR_ROOM: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// The most bytes one pass over textures picked by index held back for
+/// room since [`slot_evict`] last looked, and when the last such pass was (ms).
+#[cfg(windows)]
+static HELD_FOR_ROOM: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(windows)]
+pub(crate) fn held_for_room(bytes: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if bytes == 0 {
+        return;
+    }
+    HELD_FOR_ROOM[0].fetch_max(bytes, Relaxed);
+    HELD_FOR_ROOM[1].store(crate::host::now_ms(), Relaxed);
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+const HELD_FRESH_MS: u64 = 2_000;
+
+/// `VICTORY_SLOT_EVICT_FOR_ROOM=1` (ported from zortos293/XSEmu #152):
+/// while fast driving holds new textures back for room, frees as many bytes
+/// of cold unsampled textures (>=10 s idle, 180 s thrash protection, biggest first).
+#[cfg(windows)]
+fn for_room_settings() -> Option<(u64, u64)> {
+    static S: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    crate::asked_for!("VICTORY_SLOT_EVICT_FOR_ROOM").then(|| {
+        *S.get_or_init(|| {
+            let num = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<u64>().ok());
+            (
+                num("VICTORY_SLOT_EVICT_FOR_ROOM_IDLE_MS").unwrap_or(10_000).clamp(4_000, 60_000),
+                num("VICTORY_SLOT_EVICT_FOR_ROOM_PROTECT_MS").unwrap_or(180_000).clamp(60_000, 600_000),
+            )
+        })
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn for_room_on() -> bool {
+    for_room_settings().is_some()
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn room_need(held: u64, held_ms: u64, now_ms: u64, cap: u64) -> u64 {
+    if now_ms > held_ms.saturating_add(HELD_FRESH_MS) {
+        return 0;
+    }
+    held.min(cap)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn biggest_covering(mut copies: Vec<(usize, u64, u64)>, need: u64) -> Vec<usize> {
+    copies.sort_by_key(|&(_, used, bytes)| (std::cmp::Reverse(bytes), used));
+    let (mut left, mut over) = (need, None);
+    let mut out = Vec::new();
+    for (at, _, bytes) in copies {
+        if left == 0 {
+            break;
+        }
+        if bytes <= left {
+            left -= bytes;
+            out.push(at);
+        } else {
+            over = Some(at);
+        }
+    }
+    if left > 0
+        && let Some(at) = over
+    {
+        out.push(at);
+    }
+    out.sort_unstable();
+    out
+}
+
 #[cfg(windows)]
 fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
@@ -4206,15 +4285,39 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         }
         None => 0,
     };
+    let for_room = match (need, settings, for_room_settings()) {
+        (0, Some(((_, _, cap), _)), Some(room)) if !forced => {
+            let held = HELD_FOR_ROOM[0].swap(0, Relaxed);
+            Some((room_need(held, HELD_FOR_ROOM[1].load(Relaxed), now_ms, cap), room))
+        }
+        _ => None,
+    };
+    let (need, for_room) = match for_room {
+        Some((room_need, room)) if room_need > 0 => (room_need, Some(room)),
+        _ => (need, None),
+    };
     if need == 0 {
         return (0, 0);
     }
+    let (evict_idle_ms, protect_ms) = match for_room {
+        Some(room) => room,
+        None => (evict_idle_ms, if over_budget { 10_000 } else { PROTECT_MS }),
+    };
+    let cutoff = if for_room.is_some() {
+        record_frame_ring(frame, now_ms, evict_idle_ms)
+    } else {
+        cutoff
+    };
     // Not yet a frame `evict_idle_ms` back: nothing is known idle by its slots.
     let Some(cutoff) = cutoff else {
         return (0, 0);
     };
-    if !forced && now_ms < NEXT_SLOT_MS.load(Relaxed) {
+    if !forced && for_room.is_none() && now_ms < NEXT_SLOT_MS.load(Relaxed) {
         return (0, 0);
+    }
+    if for_room.is_some() {
+        FOR_ROOM[0].fetch_add(1, Relaxed);
+        FOR_ROOM[1].fetch_add(need, Relaxed);
     }
     // Held to the end: a texture leaves the table before it is freed, under
     // this lock (`Drop for Resource`).
@@ -4223,7 +4326,6 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     let mut raws = std::collections::HashMap::new();
     let mut long_idle_bindless = std::collections::HashSet::new();
     let bindless_ms = bindless_idle_ms();
-    let protect_ms = if over_budget { 10_000 } else { PROTECT_MS };
     for &at in all.iter() {
         // SAFETY: as in `let_go_idle`.
         let r = unsafe { &*(at as *const Resource) };
@@ -4257,10 +4359,14 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
         }
         return (0, 0);
     }
-    let emergency_sampled_cutoff = (over_budget || EVICTING.load(Relaxed)).then(|| {
-        let sampled_idle_ms = if over_budget { 20_000 } else { 30_000 };
-        record_frame_ring(frame, now_ms, sampled_idle_ms).unwrap_or(cutoff)
-    });
+    let emergency_sampled_cutoff = if for_room.is_some() && crate::sampled::marks_cover(cutoff) {
+        Some(cutoff)
+    } else {
+        (over_budget || EVICTING.load(Relaxed)).then(|| {
+            let sampled_idle_ms = if over_budget { 20_000 } else { 30_000 };
+            record_frame_ring(frame, now_ms, sampled_idle_ms).unwrap_or(cutoff)
+        })
+    };
     let (slots, kept, blocked, cold) = crate::descriptor::evictable_slots(
         &raws,
         frame,
@@ -4280,7 +4386,12 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     }
     copies.retain(|&(at, ..)| slots.contains_key(&at));
     let (mut n, mut bytes) = (0u64, 0u64);
-    for at in oldest_covering(copies, need) {
+    let chosen = if for_room.is_some() {
+        biggest_covering(copies, need)
+    } else {
+        oldest_covering(copies, need)
+    };
+    for at in chosen {
         // (A slot another thread was making is not waited for, as this
         // holds the table: the texture is in use then, and stays.)
         let (reset, busy) = crate::descriptor::evict_slots(at, &slots[&at]);
@@ -4338,6 +4449,10 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
             }
             None => {}
         }
+    }
+    if for_room.is_some() {
+        FOR_ROOM[2].fetch_add(n, Relaxed);
+        FOR_ROOM[3].fetch_add(bytes, Relaxed);
     }
     if !forced {
         NEXT_SLOT_MS.store(now_ms.saturating_add(slot_evict_backoff_ms(n, over_budget)), Relaxed);
