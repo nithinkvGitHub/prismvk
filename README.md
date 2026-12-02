@@ -1,4 +1,46 @@
-# VIctory on NVIDIA
+# PrismVK (`vk-hybrid`)
+
+Optimized Windows NVIDIA RTX (Ada / Blackwell) build of `prismvk.exe` with CPU-agnostic multi-threaded submission pipelining, `VICTORY_LEAN_SUBMIT`, D3D12 barrier batching, smart VRAM eviction (`VICTORY_SLOT_EVICT_FOR_ROOM` + `VICTORY_SPARE_BLOCKS=2`), optional LOD/cull tuning, and the `victory-vk` Vulkan 1.4 (`RebarArena`, `CommandRing`, `VK_EXT_descriptor_buffer` `BindlessDescriptorTable`) foundation.
+
+- **Releases**: [Latest PrismVK Release (`prismvk-windows-x64.zip`)](https://github.com/nithinkvGitHub/prismvk/releases/latest)
+- **Full Setup & Build Guide**: [SETUP_GUIDE.md](SETUP_GUIDE.md)
+
+---
+
+## Measured Performance (NVIDIA GeForce RTX 5070 12 GB)
+
+Measured on Windows 11, **RTX 5070 12 GB** (16 GiB ReBAR), 32 GB RAM, 1440p DLSS Quality (and verified identical CPU-bound FPS at Native 4K DLSS OFF):
+
+| Scene / Workload | Native FPS (No Frame Gen) | With 2× DLSS Frame Gen (`F1`) | Key Telemetry |
+| --- | --- | --- | --- |
+| **Open World / Ocean / Coastline** | **30 – 41.4 FPS** (`24.1 – 33.0 ms`) | **60 – 80+ FPS** | Zero crashes, zero flicker |
+| **City Streets / Fast Driving** | **22.6 – 25.2 FPS** (`39.7 – 44.2 ms`) | **45 – 50 FPS** | GPU 92–99% busy, clean water & lighting |
+| **Dense Downtown Traffic (7,500–9,000 draws)** | **18 – 22 FPS** (`30+ FPS` with optional LOD/cull) | **36 – 44+ FPS** | `0` frames >100 ms in walking tests |
+
+### Optimization Progression (Measured in Live Gameplay Logs)
+
+| Metric | Baseline (`v14`) | Final (`prismvk-final`) | Measured Gain |
+| --- | --- | --- | --- |
+| **City Native FPS (No FG)** | `11.7 – 17.7 FPS` | **`22.6 – 25.2 FPS`** | **+40 – 50% native FPS** |
+| **CPU `preparing` / frame** | `38.8 – 54.1 ms` | **`19.3 – 27.9 ms`** | **2.5× faster CPU** |
+| **`copies' refreshes` (all threads)** | `53.1 ms` | **`6.15 – 9.44 ms`** | **~6× faster** |
+| **`copies and fills`** | `3.9 – 4.4 ms` | **`0.9 – 1.5 ms`** | **3× faster** |
+| **Submission lock wait / frame** | `7.8 ms` | **`0.1 – 0.4 ms`** | **-95% to -98%** |
+| **Texture queue lock wait (5s)** | `604 ms` (`42,817` locks) | **`30 – 125 ms`** (`7k–16k` locks) | **-79% to -95%** |
+| **Idle texture pool VRAM (`SPARE_BLOCKS=2`)** | `1,670 MB` | **`676 MB`** | **-1.0 GB VRAM** |
+| **Shared PCIe RAM spill** | `7,687 MB` | **`5,466 MB`** | **-2.2 GB spill** |
+
+### Key PrismVK Improvements
+- **`VICTORY_LEAN_SUBMIT=1`** (ported from `zortos293/XSEmu` #168): O(log N) `CardedIndex` lookup, per-flush `guard_flush` + lock-free `answering`, and `VIEWS` bitmap skipping refused `GetWriteWatch` syscalls.
+- **Lock-Contention & CPU-Agnostic Scaling**: Dynamic `sync_heaps` chunking, `VICTORY_QUEUE_BATCH_MAX=512`, user-space spin-wait on `HostHeap::queue()`, and auto-scaling worker threads (`VICTORY_LIST_PRIORITY=-1`, `VICTORY_PASSES_HOT=1`) for any CPU.
+- **Fast-Driving Texture Streaming & VRAM Control**: `VICTORY_SLOT_EVICT_PERCENT=92/88`, `VICTORY_SLOT_EVICT_FOR_ROOM=1` + `VICTORY_SAMPLED_MARKS=1`, `VICTORY_TEXTURE_ROOM_PERCENT=90`, `VICTORY_TEXSPK_PASS_MS=14`, and `VICTORY_SPARE_BLOCKS=2`.
+- **D3D12 Barrier Batcher & Narrow Scopes**: Coalesces and deduplicates `ensure_state` transitions across `State::bind` / `State::prepare_for`.
+- **Clean Stock Visuals + Optional Performance Switches**: Stock visuals by default (`VICTORY_COMPUTE_FAST=0` prevents distant LOD blinking; DXR 1.1 `VICTORY_HW_RT` & `VICTORY_WATER_LIGHT` opt-in via `F1`), plus optional `VICTORY_LOD_SCALE`, `VICTORY_SMALL_CULL`, and `VICTORY_VEHICLE_LOD_BIAS` (ported from `lobomfz/VIctory-xmem`).
+- **Vulkan 1.4 Engine (`victory-vk`)**: Verified RTX 5070 tests (`23/23 PASS`) covering `RebarArena`, `CommandRing`, `Synchronization2`, `VK_KHR_ray_query`, and Phase 26 `VK_EXT_descriptor_buffer` `BindlessDescriptorTable` (65,536 slots in 256 KB ReBAR).
+
+---
+
+## Upstream VIctory on NVIDIA Reference
 
 > **Reporting a problem?** Please attach **both** logs from the run that went
 > wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address
@@ -48,8 +90,8 @@
 
 **The easy way: one file, nothing to build**
 
-1. Download `victory.exe` from the
-   [latest release](https://github.com/trustno1-coder/VIctory-NVIDIA/releases/latest).
+1. Download `prismvk-windows-x64.zip` from the
+   [latest release](https://github.com/nithinkvGitHub/prismvk/releases/latest) and extract `prismvk.exe`.
 2. Put it into the folder of **your own dump** of the title's Xbox Series
    build v1.0.2.1, next to `game_scarlett_master.exe`.
 3. Double-click it. Windows may say the publisher is unknown (the file is not
