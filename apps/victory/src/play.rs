@@ -108,13 +108,12 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_SPANS_QUICK", "1"),
     ("VICTORY_SYNC_FINE", "1"),
     ("VICTORY_HEAP_SYNC_AT_SUBMIT", "1"),
-    // Hardware DXR 1.1 ray tracing (real glass/car reflections + RTGI dress lighting)
-    // and water tiled depth lighting; disable COMPUTE_FAST to prevent distant LOD blinking.
-    ("VICTORY_HW_RT", "1"),
-    ("VICTORY_WATER_LIGHT", "1"),
+    // Disable COMPUTE_FAST by default to prevent distant LOD/culling blinking.
+    // Keep HW_RT and WATER_LIGHT opt-in via F1 menu: HW_RT disables UNIFIED_BACK (+40 MB/frame
+    // readbacks, -30 FPS & +600 MB VRAM) and WATER_LIGHT produces 32-lane wave block noise on NVIDIA.
     ("VICTORY_COMPUTE_FAST", "0"),
-    // Light without the title's ray tracing (fallback if user disables RT in F1 menu)
-    ("VICTORY_AMBIENT", "0.95"),
+    // Light without the title's ray tracing (balanced bounce + clean clamped specular reflections)
+    ("VICTORY_AMBIENT", "0.82"),
     ("VICTORY_AMBIENT_AIR", "1"),
     // Single-bounce estimate prevents feedback oscillation / blinking inside lit rooms (home).
     ("VICTORY_AMBIENT_ONCE", "1"),
@@ -122,7 +121,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_AMBIENT_CHROMA_SCRUB", "1"),
     // Smooth chroma-clamped reflection stand-in for CS_RayMiss (eliminates white sky-cube
     // blocks on glass/windshields outdoors AND indoors where depth isn't bound).
-    ("VICTORY_AMBIENT_SPECULAR", "0.85,0.35"),
+    ("VICTORY_AMBIENT_SPECULAR", "0.65,0.22"),
     ("VICTORY_AMBIENT_SPECULAR_BOUND", "1"),
     // Rays miss every node while the structure builder is off (no garbage
     // light from unbuilt structures: purple/magenta plants)
@@ -149,7 +148,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_SLOT_EVICT_LOW_PERCENT", "78"),
     ("VICTORY_SLOT_EVICT_MB", "128"),
     ("VICTORY_BINDLESS_IDLE_SECS", "0"),
-    ("VICTORY_TEXTURE_ROOM_PERCENT", "92"),
+    ("VICTORY_TEXTURE_ROOM_PERCENT", "86"),
     // Release empty texture pool blocks back to Windows WDDM instead of hoarding >1.6 GB
     // of unused VRAM blocks (`1,670 MB -> 676 MB` verified). Keep `VICTORY_WINDOWS_BAR_MB`
     // off on 12 GB cards (CPU writing 80-107 MB/frame over PCIe ReBAR slowed copies).

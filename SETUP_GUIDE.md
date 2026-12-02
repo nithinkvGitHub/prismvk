@@ -65,7 +65,7 @@ Copy-Item "E:\victory-target\release\victory.exe" "E:\victory-builds\prismvk.exe
    ```
 3. On first start:
    - Accept the prompt to download **NVIDIA DLSS / Streamline SDK** files (stored under `%LOCALAPPDATA%\victory`).
-   - With `VICTORY_HW_RT=1` enabled by default, `prismvk.exe` automatically **preloads shaders before the game UI starts** on the first run of a new build (you can also trigger it manually anytime with `.\prismvk.exe --preload`).
+   - With `VICTORY_HW_RT=1` enabled by default, `prismvk.exe` automatically **preloads shaders before the game UI starts** on the first run of a new build (you can also trigger it manually anytime with `.\prismvk.exe play --preload`).
 4. Press **`F1`** in-game to configure:
    - **Resolution**: `1440` (or `2160` native 4K)
    - **DLSS**: `quality` (or `off` for native)
@@ -81,10 +81,9 @@ All verified visual and CPU tuning defaults are baked into `prismvk.exe` automat
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `VICTORY_HW_RT` | `1` | DXR 1.1 Hardware Ray Tracing (glass/car reflections + RTGI dress lighting) |
-| `VICTORY_WATER_LIGHT` | `1` | Water tiled depth-lighting pass (fixes dark/broken pipe & ocean water) |
 | `VICTORY_COMPUTE_FAST` | `0` | Disabled by default to prevent distant LOD/culling object blinking |
-| `VICTORY_TEXTURE_ROOM_PERCENT` | `92` | Prevents distant texture uploads from stalling on the room line |
+| `VICTORY_TEXTURE_ROOM_PERCENT` | `86` | Balances distant texture streaming without filling 12 GB VRAM to 99% |
+| `VICTORY_AMBIENT` / `SPECULAR` | `0.82` / `0.65,0.22` | Clean non-RT lighting & reflections without the 40 MB/frame DXR readback hit (HW RT remains opt-in in `F1`) |
 | `VICTORY_SPARE_BLOCKS` | `2` | Releases ~1.0 GB of idle texture pool blocks back to Windows |
 | `VICTORY_LIST_PRIORITY` | `-1` | Keeps primary CPU cores free for the submitting thread (worker counts auto-scale to any CPU) |
 | `VICTORY_PASSES_HOT` | `1` | Avoids spin-starving the submitting thread on any CPU |
