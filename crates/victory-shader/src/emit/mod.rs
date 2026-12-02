@@ -559,15 +559,11 @@ pub const HOST_FLOAT_EXTENDED: u32 = HOST_FLOAT_ALL | rdna::LEGACY_PLAIN | rdna:
 /// [`host_float`] when unset.
 pub const HOST_FLOAT_DEFAULT: u32 = HOST_FLOAT_ALL;
 
-/// Compute-only NVIDIA fast-math + 128-bit coalesced load optimization
-/// (`VICTORY_COMPUTE_FAST=0` turns it off; default ON on NVIDIA).
-/// Enables `LEGACY_PLAIN` (1-op `fmul`), `TRIG_PLAIN` (3-op native `sin`/`cos`),
-/// and `WIDE` (128-bit coalesced `BufferLoad`) strictly for `HwStage::Cs`
-/// compute shaders so graphics pipelines stay 100% cached while hot compute
-/// shaders drop thousands of DXIL ops and scalar loads.
+/// Compute-only NVIDIA 128-bit coalesced load optimization
+/// (`VICTORY_COMPUTE_FAST=1` turns it on; default OFF to prevent distant LOD/culling blinking).
 pub fn compute_fast() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_COMPUTE_FAST").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COMPUTE_FAST").is_some_and(|v| v == "1"))
 }
 
 /// The bits of [`rdna_float`].

@@ -75,7 +75,7 @@ const SETTINGS: &[(&str, &str)] = &[
     // display (`SHOW_NEW_LATER=0`) so moving objects/views load ASAP without 86-frame
     // backlogs while still preventing 90 ms single-frame hitches.
     ("VICTORY_TEXSPK_PASS_MS", "20"),
-    ("VICTORY_PASSES_HOT", "250"),
+    ("VICTORY_PASSES_HOT", "1"),
     // The layer's threads a frame waits for, above normal priority (foxhound: cutscene worst second 74.8 -> 63.8 ms)
     ("VICTORY_HELPER_PRIORITY", "1"),
     // Shader writes into big write-combined copies stay on the card
@@ -108,7 +108,12 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_SPANS_QUICK", "1"),
     ("VICTORY_SYNC_FINE", "1"),
     ("VICTORY_HEAP_SYNC_AT_SUBMIT", "1"),
-    // Light without the title's ray tracing (richer bounce + 35% clamped sky reflection for shaded characters)
+    // Hardware DXR 1.1 ray tracing (real glass/car reflections + RTGI dress lighting)
+    // and water tiled depth lighting; disable COMPUTE_FAST to prevent distant LOD blinking.
+    ("VICTORY_HW_RT", "1"),
+    ("VICTORY_WATER_LIGHT", "1"),
+    ("VICTORY_COMPUTE_FAST", "0"),
+    // Light without the title's ray tracing (fallback if user disables RT in F1 menu)
     ("VICTORY_AMBIENT", "0.95"),
     ("VICTORY_AMBIENT_AIR", "1"),
     // Single-bounce estimate prevents feedback oscillation / blinking inside lit rooms (home).
@@ -144,7 +149,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_SLOT_EVICT_LOW_PERCENT", "78"),
     ("VICTORY_SLOT_EVICT_MB", "128"),
     ("VICTORY_BINDLESS_IDLE_SECS", "0"),
-    ("VICTORY_TEXTURE_ROOM_PERCENT", "84"),
+    ("VICTORY_TEXTURE_ROOM_PERCENT", "92"),
     // Release empty texture pool blocks back to Windows WDDM instead of hoarding >1.6 GB
     // of unused VRAM blocks (`1,670 MB -> 676 MB` verified). Keep `VICTORY_WINDOWS_BAR_MB`
     // off on 12 GB cards (CPU writing 80-107 MB/frame over PCIe ReBAR slowed copies).
@@ -218,14 +223,13 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_WAIT_SPIN", "250"),
     ("VICTORY_WIDE_SPIN", "150"),
     ("VICTORY_WIDE_CHUNK", "2"),
-    // Dense-traffic CPU scaling (14-core/20-thread i5-13600KF):
-    // - WIDE_THREADS=10 (was 7): spreads 57 ms of refresh copies across 10 workers.
-    // - THIN_THREADS=12 + LIST_PRIORITY=0 (was 8 @ BELOW_NORMAL): speeds up 344 ms/frame
-    //   command-list translation without starving on E-cores.
+    // Balanced CPU scaling (prevents oversubscription & submission/texture-queue lock contention):
+    // - WIDE_THREADS=6, THIN_THREADS=8, LIST_PRIORITY=-1 (BELOW_NORMAL): keeps P-cores free for
+    //   the single submitting thread while maintaining parallel refresh & list translation.
     // - FRONT_SIFT=1: parallelizes sifting 9,274 refresh spans/frame.
-    ("VICTORY_WIDE_THREADS", "10"),
-    ("VICTORY_THIN_THREADS", "12"),
-    ("VICTORY_LIST_PRIORITY", "0"),
+    ("VICTORY_WIDE_THREADS", "6"),
+    ("VICTORY_THIN_THREADS", "8"),
+    ("VICTORY_LIST_PRIORITY", "-1"),
     ("VICTORY_FRONT_SIFT", "1"),
     // Verified zero-crash, zero-recompile CPU + GPU + driving-stutter stack:
     // - NARROW_BARRIERS=1 + PLACED_FILLS=1 (above): -20 to -30 ms GPU (61-82 ms -> 32-48 ms).
@@ -262,6 +266,10 @@ const KEPT: &[&str] = &[
     "VICTORY_WIDE_SPIN",
     "VICTORY_WIDE_CHUNK",
     "VICTORY_ASYNC_QUEUE",
+    "VICTORY_HW_RT",
+    "VICTORY_WATER_LIGHT",
+    "VICTORY_COMPUTE_FAST",
+    "VICTORY_TEXTURE_ROOM_PERCENT",
     "VICTORY_CONFIG",
     "VICTORY_GAME_DIR",
     "VICTORY_CACHE_DIR",
