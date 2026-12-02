@@ -1057,12 +1057,7 @@ pub(super) fn host_rdna() -> u32 {
     if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) {
         super::rdna_float()
     } else if HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed) {
-        let base = super::host_float();
-        if base != 0 && COMPUTE_STAGE.get() && super::compute_fast() {
-            base | super::rdna::LEGACY_PLAIN | super::rdna::TRIG_PLAIN
-        } else {
-            base
-        }
+        super::host_float()
     } else {
         0
     }

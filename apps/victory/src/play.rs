@@ -71,9 +71,10 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_UPLOAD_AHEAD", "1"),
     ("VICTORY_SHOW_AFTER", "1"),
     ("VICTORY_MAP_THREADS", "1"),
-    // Double texture streaming budget to 16 ms/frame on 12 GB GPUs (uses idle CPU slack
-    // while GPU-bound to eliminate distant object pop-in during fast driving).
-    ("VICTORY_TEXSPK_PASS_MS", "8"),
+    // Aggressive texture streaming budget (20 ms pass / 28 ms stage) + immediate
+    // display (`SHOW_NEW_LATER=0`) so moving objects/views load ASAP without 86-frame
+    // backlogs while still preventing 90 ms single-frame hitches.
+    ("VICTORY_TEXSPK_PASS_MS", "20"),
     ("VICTORY_PASSES_HOT", "1"),
     // The layer's threads a frame waits for, above normal priority (foxhound: cutscene worst second 74.8 -> 63.8 ms)
     ("VICTORY_HELPER_PRIORITY", "1"),
@@ -88,12 +89,12 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_TEXTURE_NO_WAIT", "1"),
     // Keep texture streaming caught up during fast driving so vegetation/world textures don't stall in the queue.
     ("VICTORY_TEXTURE_CATCHUP", "1"),
-    ("VICTORY_TEXTURE_STAGE_MS", "12"),
+    ("VICTORY_TEXTURE_STAGE_MS", "28"),
     // Off again (2026-11-28) while foliage flickers in play: was "auto".
     ("VICTORY_LEVELS_ON_DEMAND", "0"),
     // Off while foliage flickers in the combined build (#1006 with wave 1, 2026-11-28).
     ("VICTORY_PRELUDE_UPLOADS", "1"),
-    ("VICTORY_SHOW_NEW_LATER", "1"),
+    ("VICTORY_SHOW_NEW_LATER", "0"),
     // Small textures at 4 KiB in the pool. One switch, RTX 2060, Series S:
     // about 10 fps to 13, about 800 MB less on the card (2026-11-28).
     // The device losses that kept this off are where the switch is read.
@@ -107,8 +108,8 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_SPANS_QUICK", "1"),
     ("VICTORY_SYNC_FINE", "1"),
     ("VICTORY_HEAP_SYNC_AT_SUBMIT", "1"),
-    // Light without the title's ray tracing
-    ("VICTORY_AMBIENT", "0.8"),
+    // Light without the title's ray tracing (richer bounce + 35% clamped sky reflection for shaded characters)
+    ("VICTORY_AMBIENT", "0.95"),
     ("VICTORY_AMBIENT_AIR", "1"),
     // Single-bounce estimate prevents feedback oscillation / blinking inside lit rooms (home).
     ("VICTORY_AMBIENT_ONCE", "1"),
@@ -116,7 +117,7 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_AMBIENT_CHROMA_SCRUB", "1"),
     // Smooth chroma-clamped reflection stand-in for CS_RayMiss (eliminates white sky-cube
     // blocks on glass/windshields outdoors AND indoors where depth isn't bound).
-    ("VICTORY_AMBIENT_SPECULAR", "0.75,0.2"),
+    ("VICTORY_AMBIENT_SPECULAR", "0.85,0.35"),
     ("VICTORY_AMBIENT_SPECULAR_BOUND", "1"),
     // Rays miss every node while the structure builder is off (no garbage
     // light from unbuilt structures: purple/magenta plants)
@@ -136,8 +137,8 @@ const SETTINGS: &[(&str, &str)] = &[
     // Emergency-only slot eviction at 95%/91% (paired with TEXTURE_SOFT_MB=5120 so 1440p/4K
     // high-res mips stay resident while preventing 340 ms >95% VRAM paging spikes).
     ("VICTORY_SLOT_EVICT", "1"),
-    ("VICTORY_SLOT_EVICT_PERCENT", "95"),
-    ("VICTORY_SLOT_EVICT_LOW_PERCENT", "91"),
+    ("VICTORY_SLOT_EVICT_PERCENT", "90"),
+    ("VICTORY_SLOT_EVICT_LOW_PERCENT", "84"),
     // Cap per-frame synchronous pipeline wait to 24 ms (was 500 ms) so newly encountered
     // water/splash shaders compile asynchronously instead of stalling to 2-3 FPS.
     ("VICTORY_PIPELINE_WAIT_MS", "24"),
@@ -158,9 +159,15 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_LAND_SKIP", "1"),
     // Disable 5s VirtualQuery walk over 103k regions (770-893 ms kernel VAD lock stalls).
     ("VICTORY_PROCESS_MEMORY", "0"),
-    ("VICTORY_SAMPLED_MARKS", "1"),
+    // Off: SAMPLED_EVICT=0 never consumes the marks, so SAMPLED_MARKS=1 was paying
+    // a global VRAM root-UAV write (u251) on every bindless texture sample for zero benefit.
+    ("VICTORY_SAMPLED_MARKS", "0"),
     // Off (2026-11-28): textures it let go flickered on foliage in play.
     ("VICTORY_SAMPLED_EVICT", "0"),
+    // Turn off 470 GPU timestamp queries + 235 ResolveQueryData copies/frame (set =1 to profile).
+    ("VICTORY_CARD_METER", "0"),
+    // Merge adjacent indirect executions (7,268/frame in dense areas).
+    ("VICTORY_INDIRECT_MERGE", "1"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
     ("VICTORY_BUDGET_PACK", "1"),
     // The set the 2026-11-30 native 1440p route benches ran with (route2,
