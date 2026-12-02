@@ -259,6 +259,13 @@ impl Plan {
 /// would stay for what they hold, and how many waits between the queues
 /// it would take. `VICTORY_ASYNC_QUEUE=1` (the queue itself) is not built:
 /// it plans and says so.
+/// Whether the real hardware `D3D12_COMMAND_LIST_TYPE_COMPUTE` async compute
+/// queue is live (`VICTORY_ASYNC_QUEUE=1`).
+pub(crate) fn live() -> bool {
+    static LIVE: OnceLock<bool> = OnceLock::new();
+    *LIVE.get_or_init(|| std::env::var("VICTORY_ASYNC_QUEUE").as_deref() == Ok("1"))
+}
+
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| match std::env::var("VICTORY_ASYNC_QUEUE").as_deref() {
@@ -267,9 +274,8 @@ pub(crate) fn on() -> bool {
             true
         }
         Ok("1") => {
-            tracing::warn!(
-                "VICTORY_ASYNC_QUEUE=1: the title's compute work on a host compute queue is not built (its lists are recorded as \
-                 direct lists); planned only, as with VICTORY_ASYNC_QUEUE=plan, and everything runs on the direct queue"
+            tracing::info!(
+                "VICTORY_ASYNC_QUEUE=1: hardware D3D12_COMMAND_LIST_TYPE_COMPUTE async compute queue LIVE beside direct queue"
             );
             true
         }
@@ -393,7 +399,7 @@ const WAITS: usize = 12;
 
 /// Places a submission ([`Plan::place`]): `number` as in [`Ask::number`],
 /// `card` and `steps` as there, `lists` its host lists, `finished` as there.
-pub(crate) fn place(probe: Probe, number: u64, card: bool, steps: bool, lists: usize, finished: u64) {
+pub(crate) fn place(probe: Probe, number: u64, card: bool, steps: bool, lists: usize, finished: u64) -> Placed {
     let title = probe.title.map(|t| t.0);
     let ask = Ask {
         number,
@@ -436,6 +442,7 @@ pub(crate) fn place(probe: Probe, number: u64, card: bool, steps: bool, lists: u
             STATS[COMPUTE_WAITS].fetch_add(1, Relaxed);
         }
     }
+    placed
 }
 
 /// For the frame-rate line.
@@ -479,6 +486,14 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase24_legal_compute_state_masks_pixel_read_to_non_pixel_read() {
+        assert_eq!(crate::host::legal_compute_state(0x40 | 0x80), 0x40);
+        assert_eq!(crate::host::legal_compute_state(0x80), 0x40);
+        assert_eq!(crate::host::legal_compute_state(0x8), 0x8);
+        assert_eq!(crate::host::legal_compute_state(0x0), 0x0);
+    }
 
     fn ask(number: u64, title: Option<u32>) -> Ask<'static> {
         Ask {

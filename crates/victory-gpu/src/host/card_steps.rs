@@ -2608,6 +2608,7 @@ mod tests {
             back: vec![(shadow.clone(), vec![(start, start + 4096)])],
             own: None,
             texture_back_ranges: vec![(start + 256, start + 512)],
+            compute_fence: 0,
         })];
         let active = writers(&items);
         assert!(

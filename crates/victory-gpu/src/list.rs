@@ -443,12 +443,24 @@ fn lazy() -> bool {
     })
 }
 
+#[cfg(windows)]
+static IDLE_COMPUTE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
+
 /// A host list open for recording: one that has run, as a title's list is
 /// after its reset, or a new one.
 #[cfg(windows)]
 fn fresh_list() -> Option<crate::host::HostList> {
+    fresh_list_for(0)
+}
+
+/// Like [`fresh_list`], but creates/reuses a hardware `D3D12_COMMAND_LIST_TYPE_COMPUTE`
+/// list when `kind == 2` (`COMPUTE`) and `VICTORY_ASYNC_QUEUE=1` is active.
+#[cfg(windows)]
+fn fresh_list_for(kind: u32) -> Option<crate::host::HostList> {
+    let want_compute = kind == crate::host::two_queues::COMPUTE && crate::host::two_queues::live();
+    let pool = if want_compute { &IDLE_COMPUTE } else { &IDLE };
     let idle = {
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut idle = pool.lock().unwrap_or_else(|e| e.into_inner());
         let taken = idle.0.pop();
         if let Some(Idle(_, bytes, _)) = &taken {
             idle.1 -= bytes;
@@ -457,7 +469,13 @@ fn fresh_list() -> Option<crate::host::HostList> {
     };
     match idle {
         Some(Idle(list, _, _)) => Some(list),
-        None => crate::host::host().and_then(|h| h.new_list().ok()),
+        None => crate::host::host().and_then(|h| {
+            if want_compute {
+                h.new_compute_list().ok()
+            } else {
+                h.new_list().ok()
+            }
+        }),
     }
 }
 
@@ -482,7 +500,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !ran.contains(&i) {
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        let pool = if host.is_compute() { &IDLE_COMPUTE } else { &IDLE };
+        if pool.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
             // Its submission has run: its prelude and read-backs serve another list.
             host.give_prelude();
             host.recycle_read_backs();
@@ -492,7 +511,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // goes, its allocators stay.
         host.reset();
         let bytes = host.scratch_kept();
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut idle = pool.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
             let now = crate::host::now_ms();
             idle.0.push(Idle(host, bytes, now));
@@ -545,7 +564,7 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     }
-    let Some(fresh) = fresh_list() else {
+    let Some(fresh) = fresh_list_for(list.kind) else {
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -633,7 +652,8 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let spare = if lazy() {
             None
         } else {
-            let Some(fresh) = fresh_list() else {
+            let kind = unsafe { (*this.cast::<List>()).kind };
+            let Some(fresh) = fresh_list_for(kind) else {
                 continue;
             };
             // A new host list is open; the title's next call on its list is a
@@ -713,7 +733,8 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         let spare = if lazy() {
             None
         } else {
-            let Some(fresh) = fresh_list() else {
+            let kind = unsafe { (*this.cast::<List>()).kind };
+            let Some(fresh) = fresh_list_for(kind) else {
                 continue;
             };
             // A new host list is open; the title's next call on its list is a
@@ -851,11 +872,18 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         uploads: Default::default(),
         closed: AtomicBool::new(false),
         #[cfg(windows)]
-        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
-            Ok(list) => Some(list),
-            Err(e) => {
-                tracing::warn!(error = %e, "no host command list");
-                None
+        host: crate::host::host().filter(|_| !thin).and_then(|h| {
+            let res = if kind == crate::host::two_queues::COMPUTE && crate::host::two_queues::live() {
+                h.new_compute_list()
+            } else {
+                h.new_list()
+            };
+            match res {
+                Ok(list) => Some(list),
+                Err(e) => {
+                    tracing::warn!(error = %e, "no host command list");
+                    None
+                }
             }
         }),
         #[cfg(windows)]
@@ -994,7 +1022,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         // Left without a host list at its submission (`lazy`): it takes one
         // now, as a submission would have left it.
         if list.host.is_none()
-            && let Some(fresh) = fresh_list()
+            && let Some(fresh) = fresh_list_for(list.kind)
         {
             fresh.leave_open();
             list.host = Some(fresh);
@@ -1410,7 +1438,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
     if let Some((texture, before)) = list.transition(resource, state) {
-        let state = crate::host::legal_state(texture, state);
+        let state = crate::host::legal_state_for_list(list.is_compute(), texture, state);
         let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
         // SAFETY: an open list and a live texture.
         unsafe { crate::barstat::rb(&list.list, &[barrier]) };
@@ -4212,7 +4240,7 @@ fn value_written(this: This, address: u64, value: u64) {
         let Some(current) = list.host.as_ref() else {
             return;
         };
-        let Some(fresh) = fresh_list() else {
+        let Some(fresh) = fresh_list_for(list.kind) else {
             return;
         };
         current.close();

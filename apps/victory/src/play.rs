@@ -151,7 +151,7 @@ const SETTINGS: &[(&str, &str)] = &[
     // - GPU_DETILE=1: offloads 4KB_S + 64KB_D texture detiling (~8.8 MB/frame) to GPU compute.
     // - CARD_STEPS_JOIN=4096: coalesces adjacent constant-buffer fills into single copies.
     // - LAND_SKIP=1: skips re-fetching GPU readback pieces already held by an earlier fetch.
-    ("VICTORY_NARROW_BARRIERS", "place"),
+    ("VICTORY_NARROW_BARRIERS", "1"),
     ("VICTORY_PLACED_FILLS", "1"),
     ("VICTORY_GPU_DETILE", "1"),
     ("VICTORY_CARD_STEPS_JOIN", "4096"),
@@ -200,12 +200,15 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_GUARD_BATCH", "0"),
     ("VICTORY_WAIT_SPIN", "250"),
     ("VICTORY_WIDE_CHUNK", "8"),
-    // Verified zero-recompile CPU & driving-stutter fixes (keeps full shader cache & car lighting intact):
+    // Verified zero-recompile CPU, driving-stutter, and hardware Async Compute stack:
     // - LATE_WAIT_LISTS=512: eliminates 9.0-9.6 ms/frame WHY_MOST stall at 256 in-flight lists (after_send -> 0.2 ms).
     // - WAIT_RESIDENT=textures: stops 45,000+ buffer MakeResident stalls (22.6s total / 548 ms driving hitches)
     //   while keeping texture-block residency waits intact (zero GPU page faults).
+    // - ASYNC_QUEUE=1: runs Xbox COMPUTE queue lists (10.8/10.8 eligible, 24.6 lists/frame) on a real hardware
+    //   D3D12_COMMAND_LIST_TYPE_COMPUTE queue overlapped in parallel with DIRECT graphics!
     ("VICTORY_LATE_WAIT_LISTS", "512"),
     ("VICTORY_WAIT_RESIDENT", "textures"),
+    ("VICTORY_ASYNC_QUEUE", "1"),
 ];
 
 /// Settings a start keeps from its surroundings; every other

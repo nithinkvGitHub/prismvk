@@ -71,6 +71,13 @@ pub(crate) struct Host {
     /// With [`relay_copy`]: the card's copy queue and the list for it, made
     /// once ([`Host::relay_copying`]); `None` inside if they could not be.
     relay_copying: OnceLock<Option<(Prelude, ID3D12CommandQueue)>>,
+    /// With `VICTORY_ASYNC_QUEUE=1`: real hardware `D3D12_COMMAND_LIST_TYPE_COMPUTE`
+    /// queue + cross-queue timeline fences for true parallel GPU compute overlap.
+    compute_queue: Option<ID3D12CommandQueue>,
+    compute_fence: Option<ID3D12Fence>,
+    compute_seq: std::sync::atomic::AtomicU64,
+    direct_handoff_fence: Option<ID3D12Fence>,
+    direct_handoff_seq: std::sync::atomic::AtomicU64,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -1831,6 +1838,25 @@ fn create() -> anyhow::Result<Host> {
         let rtv_start = rtvs.GetCPUDescriptorHandleForHeapStart().ptr;
         let dsv_start = dsvs.GetCPUDescriptorHandleForHeapStart().ptr;
         tracing::info!("host D3D12 device ready");
+        let (compute_queue, compute_fence, direct_handoff_fence) = if two_queues::live() {
+            let cq = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                    ..Default::default()
+                })
+                .ok();
+            let cf = device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).ok();
+            let dhf = device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).ok();
+            if cq.is_some() && cf.is_some() && dhf.is_some() {
+                tracing::info!("host D3D12 hardware COMPUTE queue ready (VICTORY_ASYNC_QUEUE=1)");
+                (cq, cf, dhf)
+            } else {
+                tracing::warn!("host D3D12 hardware COMPUTE queue could not be created; falling back to DIRECT");
+                (None, None, None)
+            }
+        } else {
+            (None, None, None)
+        };
         crate::upload::reserve_early();
         say_separation_switches();
         Ok(Host {
@@ -1853,6 +1879,11 @@ fn create() -> anyhow::Result<Host> {
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
             relay_copying: OnceLock::new(),
+            compute_queue,
+            compute_fence,
+            compute_seq: std::sync::atomic::AtomicU64::new(0),
+            direct_handoff_fence,
+            direct_handoff_seq: std::sync::atomic::AtomicU64::new(0),
         })
     }
 }
@@ -2263,6 +2294,8 @@ pub(crate) struct HostList {
     /// one, which keeps the most memory its list ever recorded into it, goes.
     allocator: Mutex<(ID3D12CommandAllocator, u64)>,
     pub(crate) list: ID3D12GraphicsCommandList,
+    /// True when created as `D3D12_COMMAND_LIST_TYPE_COMPUTE` (`VICTORY_ASYNC_QUEUE=1`).
+    is_compute: bool,
     /// The same list as `ID3D12GraphicsCommandList7`, asked once when it was
     /// made: the narrow barriers and the placed copies use it on every
     /// submission, and each `.cast::<>()` there is a `QueryInterface`.
@@ -2489,7 +2522,12 @@ pub(crate) static ALLOCATOR_TRIMS: [std::sync::atomic::AtomicU64; 2] = [const { 
 /// new one if it is old enough, and the old one is retired. Whether it was
 /// (the new one needs no reset). To be called only where the allocator's
 /// last commands have run. Without the switch: nothing, false.
-fn allocator_refresh(allocator: &mut ID3D12CommandAllocator, made: &mut u64, count: &std::sync::atomic::AtomicU64) -> bool {
+fn allocator_refresh(
+    allocator: &mut ID3D12CommandAllocator,
+    made: &mut u64,
+    count: &std::sync::atomic::AtomicU64,
+    is_compute: bool,
+) -> bool {
     let Some(secs) = allocator_trim() else {
         return false;
     };
@@ -2500,9 +2538,14 @@ fn allocator_refresh(allocator: &mut ID3D12CommandAllocator, made: &mut u64, cou
     let Some(host) = host() else {
         return false;
     };
+    let list_type = if is_compute {
+        D3D12_COMMAND_LIST_TYPE_COMPUTE
+    } else {
+        D3D12_COMMAND_LIST_TYPE_DIRECT
+    };
     // SAFETY: plain object creation.
     let fresh: windows::core::Result<ID3D12CommandAllocator> =
-        unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) };
+        unsafe { host.device.CreateCommandAllocator(list_type) };
     match fresh {
         Ok(fresh) => {
             retire(std::mem::replace(allocator, fresh));
@@ -5600,6 +5643,8 @@ struct Handoff {
     heaps: crate::descriptor::SyncedHeaps,
     /// The slots its steps on the card fill ([`off_line`]).
     slots: Option<card_steps::Slots>,
+    /// Async compute placement from `two_queues::place` (`VICTORY_ASYNC_QUEUE=1`).
+    placed: Option<two_queues::Placed>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; a handoff is touched by the
@@ -5705,6 +5750,8 @@ struct Flight {
     /// The list of ours that ran ahead of them ([`card_steps`]).
     own: Option<card_steps::Taken>,
     texture_back_ranges: Vec<(usize, usize)>,
+    /// Non-zero when this flight executed lists on `Host::compute_queue`.
+    compute_fence: u64,
 }
 
 /// One thing in the line of what waits for the card, in order.
@@ -7081,7 +7128,20 @@ fn relay_worker() {
             }
         };
         match next {
-            Ok(items) => host.relay_land(items, &mut fetch),
+            Ok(items) => {
+                let max_cf = items
+                    .iter()
+                    .filter_map(|l| match l {
+                        Late::Run(f) => Some(f.compute_fence),
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap_or(0);
+                if max_cf > 0 {
+                    host.wait_compute_fence(max_cf, event);
+                }
+                host.relay_land(items, &mut fetch);
+            }
             Err(u64::MAX) => fail(format_args!("relay: device lost before publishing queued GPU work")),
             Err(target) => {
                 let waiting = std::time::Instant::now();
@@ -7816,13 +7876,23 @@ impl Host {
         })
     }
 
-    /// A new list, open for recording.
+    /// A new direct list, open for recording.
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
+        self.new_list_typed(false)
+    }
+
+    /// A new hardware `D3D12_COMMAND_LIST_TYPE_COMPUTE` list (falls back to direct
+    /// if the hardware compute queue is not active).
+    pub(crate) fn new_compute_list(&self) -> windows::core::Result<HostList> {
+        self.new_list_typed(self.compute_queue.is_some())
+    }
+
+    fn new_list_typed(&self, is_compute: bool) -> windows::core::Result<HostList> {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let before = private_bytes();
-        let list = self.make_list();
+        let list = self.make_list_typed(is_compute);
         LISTS[0].fetch_add(1, Ordering::Relaxed);
         // (May shrink while a list is made, on another thread's account:
         // added as it is, the sum is what counts.)
@@ -7864,15 +7934,20 @@ impl Host {
         }
     }
 
-    fn make_list(&self) -> windows::core::Result<HostList> {
+    fn make_list_typed(&self, is_compute: bool) -> windows::core::Result<HostList> {
+        let list_type = if is_compute {
+            D3D12_COMMAND_LIST_TYPE_COMPUTE
+        } else {
+            D3D12_COMMAND_LIST_TYPE_DIRECT
+        };
         // SAFETY: plain object creation.
         unsafe {
             let allocator: ID3D12CommandAllocator = self
                 .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                .CreateCommandAllocator(list_type)?;
             let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
                 0,
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                list_type,
                 &allocator,
                 None,
             )?;
@@ -7909,6 +7984,7 @@ impl Host {
                 allocator: Mutex::new((allocator, now_ms())),
                 list7: list.cast::<ID3D12GraphicsCommandList7>().ok(),
                 list,
+                is_compute,
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 shared_scratch: Mutex::new(Scratch::shared()),
@@ -9713,6 +9789,7 @@ impl Host {
                 back: sent.back,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
+                compute_fence: 0,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
             *flying >= late_most()
@@ -9772,6 +9849,7 @@ impl Host {
                 back: sent.back,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
+                compute_fence: 0,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
         }
@@ -9856,14 +9934,7 @@ impl Host {
         let cuts: Vec<usize> = h.parts.iter().filter_map(|&n| h.firsts.get(n).copied()).collect();
         // SAFETY: closed lists; the fence is ours, and its value was given
         // under the submission lock, in the order of this thread's sends.
-        let signalled = unsafe {
-            let mut from = 0;
-            for to in cuts.into_iter().chain([h.lists.len()]) {
-                self.queue.ExecuteCommandLists(&h.lists[from..to]);
-                from = to;
-            }
-            self.queue.Signal(&self.fence, h.fence)
-        };
+        let signalled = self.execute_on_queues(&h.lists, &cuts, h.fence, h.placed, Some(h.number));
         awake::sent(&self.device);
         #[cfg(feature = "diagnostics")]
         crate::timeline::sent(sending, h.fence, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
@@ -9874,6 +9945,131 @@ impl Host {
         split.part(5);
         SEND_STATS[0].fetch_add(1, Ordering::Relaxed);
         SEND_STATS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+
+    /// Blocks `event` until `compute_fence` reaches `target` (0 ns if already reached).
+    fn wait_compute_fence(&self, target: u64, event: HANDLE) {
+        let Some(cf) = &self.compute_fence else {
+            return;
+        };
+        // SAFETY: live fence and caller's event.
+        if unsafe { cf.GetCompletedValue() } < target {
+            unsafe { wait_host_fence(cf, target, event, "async compute") };
+        }
+    }
+
+    /// Executes `lists` across `self.queue` (DIRECT) and `self.compute_queue` (COMPUTE)
+    /// when `VICTORY_ASYNC_QUEUE=1` is active, inserting GPU-only cross-queue `Wait`/`Signal`
+    /// handoffs strictly where `placed` (`two_queues::Plan`) reports a real dependency.
+    fn execute_on_queues(
+        &self,
+        lists: &[Option<ID3D12CommandList>],
+        cuts: &[usize],
+        fence_val: u64,
+        placed: Option<two_queues::Placed>,
+        flight_number: Option<u64>,
+    ) -> windows::core::Result<()> {
+        let (Some(cq), Some(cf), Some(dhf)) = (
+            self.compute_queue.as_ref(),
+            self.compute_fence.as_ref(),
+            self.direct_handoff_fence.as_ref(),
+        ) else {
+            return unsafe {
+                let mut from = 0;
+                for &to in cuts {
+                    before_send(&self.queue);
+                    self.queue.ExecuteCommandLists(&lists[from..to]);
+                    from = to;
+                }
+                if from < lists.len() {
+                    before_send(&self.queue);
+                    self.queue.ExecuteCommandLists(&lists[from..]);
+                }
+                self.queue.Signal(&self.fence, fence_val)
+            };
+        };
+
+        let is_comp = |cl: &Option<ID3D12CommandList>| -> bool {
+            cl.as_ref()
+                .is_some_and(|c| unsafe { c.GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE })
+        };
+        let has_compute = lists.iter().any(is_comp);
+
+        if !has_compute {
+            // Pure DIRECT submission: GPU-wait on compute_queue ONLY if two_queues::Plan
+            // reported a real dependency on prior async compute work.
+            let need_wait = placed.is_some_and(|p| {
+                p.engine == two_queues::Engine::Direct && p.wait.is_some()
+            });
+            return unsafe {
+                if need_wait {
+                    let cv = self.compute_seq.load(Ordering::Acquire);
+                    if cv > 0 {
+                        self.queue.Wait(cf, cv)?;
+                    }
+                }
+                let mut from = 0;
+                for &to in cuts {
+                    before_send(&self.queue);
+                    self.queue.ExecuteCommandLists(&lists[from..to]);
+                    from = to;
+                }
+                if from < lists.len() {
+                    before_send(&self.queue);
+                    self.queue.ExecuteCommandLists(&lists[from..]);
+                }
+                self.queue.Signal(&self.fence, fence_val)
+            };
+        }
+
+        // Mixed or pure COMPUTE submission: execute contiguous DIRECT runs on `self.queue`
+        // and COMPUTE runs on hardware `self.compute_queue` with GPU-only handoffs!
+        let mut last_cv = 0u64;
+        let mut direct_signaled = false;
+        unsafe {
+            let mut i = 0;
+            while i < lists.len() {
+                let run_compute = is_comp(&lists[i]);
+                let mut j = i + 1;
+                while j < lists.len() && is_comp(&lists[j]) == run_compute {
+                    j += 1;
+                }
+                if run_compute {
+                    let need_direct_wait = direct_signaled
+                        || placed.is_some_and(|p| p.wait.is_some());
+                    if need_direct_wait {
+                        let dv = self.direct_handoff_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                        self.queue.Signal(dhf, dv)?;
+                        cq.Wait(dhf, dv)?;
+                        direct_signaled = false;
+                    }
+                    cq.ExecuteCommandLists(&lists[i..j]);
+                    let cv = self.compute_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                    cq.Signal(cf, cv)?;
+                    last_cv = cv;
+                } else {
+                    if last_cv > 0 {
+                        self.queue.Wait(cf, last_cv)?;
+                    }
+                    before_send(&self.queue);
+                    self.queue.ExecuteCommandLists(&lists[i..j]);
+                    direct_signaled = true;
+                }
+                i = j;
+            }
+            if last_cv > 0 {
+                if let Some(num) = flight_number {
+                    let mut ln = line();
+                    if let Some(f) = ln.line.iter_mut().find_map(|l| match l {
+                        Late::Run(f) if f.number == num => Some(f),
+                        _ => None,
+                    }) {
+                        f.compute_fence = last_cv;
+                    }
+                }
+            }
+            self.queue.Signal(&self.fence, fence_val)
+        }
     }
 
     /// Waits for the card to run every flight in the air ([`late`]) and
@@ -10456,11 +10652,11 @@ impl Host {
         if let Some(own) = take.as_ref().and_then(|t| t.own.as_ref()) {
             own.copied();
         }
-        if let Some(probe) = probe {
+        let placed = probe.map(|probe| {
             let finished = FINISHED.load(Ordering::Acquire);
             let carded = card.is_some() || take.is_some();
-            two_queues::place(probe, this_submission, carded, own.is_some(), runs.len(), finished);
-        }
+            two_queues::place(probe, this_submission, carded, own.is_some(), runs.len(), finished)
+        });
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
         for (shadow, at, bytes) in batch.placed.drain(..) {
@@ -10494,6 +10690,7 @@ impl Host {
                 flown,
                 heaps: heaps_synced,
                 slots: own.as_mut().and_then(card_steps::Taken::slots),
+                placed,
             };
             let sent = Sent {
                 number: this_submission,
@@ -10552,15 +10749,7 @@ impl Host {
                 beside::send(&self.device, &self.queue, runs, &put_beside);
             }
             // SAFETY: closed lists; the fence is ours.
-            let signalled = unsafe {
-                let mut from = 0;
-                for to in cuts.into_iter().chain([lists.len()]) {
-                    before_send(&self.queue);
-                    self.queue.ExecuteCommandLists(&lists[from..to]);
-                    from = to;
-                }
-                self.queue.Signal(&self.fence, *submitted)
-            };
+            let signalled = self.execute_on_queues(&lists, &cuts, *submitted, placed, None);
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
@@ -11424,7 +11613,7 @@ impl HostList {
             // skornuta, skornuta/victory-memory-stack 57fb136, GPL-3.0.)
             let mut allocator = self.allocator.lock().unwrap_or_else(|e| e.into_inner());
             let (allocator, made) = &mut *allocator;
-            let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[0]);
+            let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[0], self.is_compute);
             // SAFETY: the list is not executing; a fresh allocator is new
             // and empty.
             if !fresh && let Err(e) = unsafe { allocator.Reset() } {
@@ -11555,6 +11744,12 @@ impl HostList {
     /// list: the host texture and the state it leaves, if that is a change.
     /// The list's first use of a texture records nothing: its prelude brings
     /// the texture there at submission.
+    /// True when this host list is a hardware `D3D12_COMMAND_LIST_TYPE_COMPUTE` list.
+    #[inline]
+    pub(crate) fn is_compute(&self) -> bool {
+        self.is_compute
+    }
+
     pub(crate) fn transition(
         &self,
         resource: crate::object::This,
@@ -11565,7 +11760,10 @@ impl HostList {
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
         let aliased = copy.aliased_rt.is_some().then(|| copy.clone());
-        let wanted = legal_for(copy.flags(), wanted);
+        let mut wanted = legal_for(copy.flags(), wanted);
+        if self.is_compute {
+            wanted = legal_compute_state(wanted);
+        }
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let out = match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -12017,7 +12215,7 @@ impl HostList {
         // (`VICTORY_ALLOCATOR_TRIM=1`: an old allocator is taken anew here,
         // before the prelude records again; memory stack by skornuta,
         // skornuta/victory-memory-stack 57fb136, GPL-3.0.)
-        let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[1]);
+        let fresh = allocator_refresh(allocator, made, &ALLOCATOR_TRIMS[1], false);
         let (allocator, list) = (&*allocator, &*list);
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live. A fresh allocator is new and empty.
@@ -17866,6 +18064,21 @@ mod title_window_tests {
 /// `state` without the bits the host texture's flags forbid: the console
 /// lets the title name states its own resources allow (unordered access on
 /// a depth target, whose host copy cannot have both).
+/// Masks `state` to states legal on a `D3D12_COMMAND_LIST_TYPE_COMPUTE` list
+/// (`PIXEL_SHADER_RESOURCE` 0x80 promotes to `NON_PIXEL_SHADER_RESOURCE` 0x40).
+#[inline]
+pub(crate) fn legal_compute_state(mut state: u32) -> u32 {
+    if state & 0x80 != 0 {
+        state = (state & !0x80) | 0x40;
+    }
+    state & two_queues::COMPUTE_STATES
+}
+
+pub(crate) fn legal_state_for_list(is_compute: bool, texture: &ID3D12Resource, state: u32) -> u32 {
+    let s = legal_state(texture, state);
+    if is_compute { legal_compute_state(s) } else { s }
+}
+
 pub(crate) fn legal_state(texture: &ID3D12Resource, state: u32) -> u32 {
     // SAFETY: a plain query.
     legal_for(unsafe { texture.GetDesc() }.Flags.0 as u32, state)
